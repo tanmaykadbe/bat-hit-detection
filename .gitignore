@@ -1,0 +1,21 @@
+# Python virtual environments & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Runtime uploads, generated outputs & local history
+data/uploads/
+data/outputs/
+data/history.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Environment / secrets (none required by this project)
+.env
+.env.*
