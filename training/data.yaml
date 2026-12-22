@@ -1,0 +1,15 @@
+# Cricket Studio — Custom YOLOv8 Dataset Config
+# Label your behind-the-bowler training videos in free CVAT or Roboflow using these 5 classes.
+# Export in "YOLOv8" format and place folders under training/dataset/.
+
+path: ./dataset
+train: images/train
+val: images/val
+
+nc: 5
+names:
+  0: ball
+  1: bowler
+  2: batsman
+  3: umpire
+  4: stumps

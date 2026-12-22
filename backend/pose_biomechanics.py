@@ -108,6 +108,41 @@ def _is_far_crease_candidate(pts: list[PoseJoint]) -> bool:
     return (0.28 <= cx <= 0.72) and (0.14 <= cy <= 0.62) and (0.04 <= bh <= 0.34)
 
 
+def _select_foreground_bowler(
+    candidates: list[list[PoseJoint]],
+    prev_centers: list[tuple[float, float]],
+    last_bowler_center: tuple[float, float] | None,
+) -> list[PoseJoint]:
+    """Pick the active bowler over a stationary foreground umpire using overhead arm + motion + size tie-break."""
+    if len(candidates) == 1:
+        return candidates[0]
+
+    best_p = candidates[0]
+    best_score = -1e9
+    for p in candidates:
+        cx, cy = _person_center(p)
+        bh = _person_bbox_height(p)
+        _side, elev = _highest_wrist_above_shoulder(p)
+        arm_bonus = max(0.0, elev) * 2.5
+        if prev_centers:
+            move_dist = min(math.hypot(cx - pc[0], cy - pc[1]) for pc in prev_centers)
+            # Ignore huge one-frame teleport jumps (> 0.25) when estimating motion
+            motion_bonus = min(0.18, move_dist) * 3.0 if move_dist < 0.25 else 0.0
+        else:
+            motion_bonus = 0.0
+        track_bonus = 0.0
+        if last_bowler_center is not None:
+            d_last = math.hypot(cx - last_bowler_center[0], cy - last_bowler_center[1])
+            if d_last < 0.16:
+                track_bonus = 0.18 * (1.0 - d_last / 0.16)
+        size_tiebreak = bh * 0.30 + cy * 0.12
+        score = arm_bonus + motion_bonus + track_bonus + size_tiebreak
+        if score > best_score:
+            best_score = score
+            best_p = p
+    return best_p
+
+
 def detect_release_peaks_by_pose(
     frames: list[np.ndarray],
     fps: float,
@@ -125,7 +160,7 @@ def detect_release_peaks_by_pose(
     opts = vision.PoseLandmarkerOptions(
         base_options=mp.tasks.BaseOptions(model_asset_path=str(model_path)),
         running_mode=vision.RunningMode.VIDEO,
-        num_poses=2,
+        num_poses=4,
         min_pose_detection_confidence=0.35,
         min_pose_presence_confidence=0.35,
         min_tracking_confidence=0.35,
@@ -172,17 +207,157 @@ def detect_release_peaks_by_pose(
     return selected
 
 
+def _select_bowler_track_id(tracks: list[dict[str, Any]]) -> int | None:
+    """Pick the single best bowler track across the whole shot (overhead arm + motion spread, ignoring umpires/edge noise)."""
+    best_id = None
+    best_score = -1e9
+    for tid, tr in enumerate(tracks):
+        items = tr["items"]
+        if len(items) < 4:
+            continue
+        xs = [it[1] for it in items]
+        ys = [it[2] for it in items]
+        bhs = [it[3] for it in items]
+        max_elev = max(it[4] for it in items)
+        spread = math.hypot(max(xs) - min(xs), max(ys) - min(ys))
+        avg_bh = sum(bhs) / len(bhs)
+        arm_score = max(0.0, max_elev) * 4.0
+        motion_score = min(0.35, spread) * 1.2
+        size_score = avg_bh * 0.25
+        score = arm_score + motion_score + size_score
+        if score > best_score:
+            best_score = score
+            best_id = tid
+    return best_id
+
+
+def _finalize_pose_roles(
+    poses_by_frame: dict[int, dict[str, list[PoseJoint]]],
+    w: int,
+    h: int,
+    fps: float,
+    release_hint_frame: int | None,
+    tracker_mode: str,
+) -> dict[str, Any]:
+    """Compute bowler/batsman joint metrics, peak release frame, and bowling arm from resolved per-frame roles."""
+    bowler_metrics_list: list[dict[str, Any]] = []
+    batsman_metrics_list: list[dict[str, Any]] = []
+    arm_votes: list[str] = []
+    peak_release_candidates: list[tuple[int, float, tuple[float, float] | None, str]] = []
+
+    for idx in sorted(poses_by_frame.keys()):
+        frame_roles = poses_by_frame[idx]
+        if "bowler" in frame_roles:
+            b_pts = frame_roles["bowler"]
+            side, elev = _highest_wrist_above_shoulder(b_pts)
+            if elev > 0.05:
+                arm_votes.append(side)
+            w_idx = LM[f"{side}_wrist"]
+            wrist_px = (b_pts[w_idx].x * w, b_pts[w_idx].y * h) if _vis(b_pts, w_idx) else None
+            peak_release_candidates.append((idx, elev, wrist_px, side))
+            b_elb = _joint_angle(b_pts, side, "shoulder", "elbow", "wrist", w, h)
+            front_side = "left" if side == "right" else "right"
+            b_knee = _joint_angle(b_pts, front_side, "hip", "knee", "ankle", w, h)
+            b_trunk = _torso_tilt(b_pts, w, h)
+            bowler_metrics_list.append({
+                "frame": idx,
+                "arm": side,
+                "wrist_elev": elev,
+                "elbow_angle": b_elb,
+                "front_knee_angle": b_knee,
+                "trunk_tilt": b_trunk,
+                "wrist_px": wrist_px,
+            })
+        if "batsman" in frame_roles:
+            bat_pts = frame_roles["batsman"]
+            f_elb = _joint_angle(bat_pts, "left", "shoulder", "elbow", "wrist", w, h)
+            b_elb = _joint_angle(bat_pts, "right", "shoulder", "elbow", "wrist", w, h)
+            f_knee = _joint_angle(bat_pts, "left", "hip", "knee", "ankle", w, h)
+            spine = _torso_tilt(bat_pts, w, h)
+            batsman_metrics_list.append({
+                "frame": idx,
+                "front_elbow_angle": f_elb,
+                "back_elbow_angle": b_elb,
+                "front_knee_angle": f_knee,
+                "spine_tilt": spine,
+            })
+
+    pose_release_frame = None
+    pose_release_wrist = None
+    release_arm = None
+    elevated = [c for c in peak_release_candidates if c[1] > 0.06]
+    if elevated:
+        if release_hint_frame is not None:
+            near_hint = [c for c in elevated if abs(c[0] - release_hint_frame) <= int(round(0.48 * fps))]
+            pool = near_hint or [c for c in elevated if abs(c[0] - release_hint_frame) <= int(round(0.95 * fps))] or elevated
+        else:
+            pool = elevated
+        best_rel = max(pool, key=lambda c: c[1])
+        pose_release_frame = best_rel[0]
+        pose_release_wrist = best_rel[2]
+        release_arm = best_rel[3]
+
+    detected_arm = release_arm if release_arm is not None else (
+        max(("right", "left"), key=lambda s: arm_votes.count(s)) if arm_votes else "right"
+    )
+    bowler_summary = _summarize_pose_list(
+        bowler_metrics_list,
+        ["elbow_angle", "front_knee_angle", "trunk_tilt"],
+        extra={
+            "detected_frames": len(bowler_metrics_list),
+            "detected_arm": detected_arm,
+            "pose_release_frame": pose_release_frame,
+            "pose_release_wrist": pose_release_wrist,
+            "tracker_mode": tracker_mode,
+        },
+    )
+    batsman_summary = _summarize_pose_list(
+        batsman_metrics_list,
+        ["front_elbow_angle", "back_elbow_angle", "front_knee_angle", "spine_tilt"],
+        extra={"detected_frames": len(batsman_metrics_list)},
+    )
+    return {
+        "poses_by_frame": poses_by_frame,
+        "bowler": bowler_summary,
+        "batsman": batsman_summary,
+        "detected_arm": detected_arm,
+        "pose_release_frame": pose_release_frame,
+        "pose_release_wrist": pose_release_wrist,
+        "tracker_mode": tracker_mode,
+    }
+
+
 def analyze_poses_in_frames(
     frames: list[np.ndarray],
     fps: float,
     model_path: Path,
     release_hint_frame: int | None = None,
 ) -> dict[str, Any]:
-    """Run two-stage MediaPipe PoseLandmarker: full-frame for bowler + zoomed far-crease ROI for batsman."""
+    """Run YOLOv8 + ByteTrack + cropped single-person MediaPipe Pose (with full-frame fallback)."""
     if not frames or not model_path.exists():
         return {"poses_by_frame": {}, "bowler": {}, "batsman": {}, "detected_arm": "right"}
 
     h, w = frames[0].shape[:2]
+
+    # Primary high-accuracy path: YOLOv8 + ByteTrack + per-player cropped single-person MediaPipe
+    try:
+        from .person_tracker import is_yolo_available, run_yolo_bytetrack_pose
+
+        if is_yolo_available():
+            yt = run_yolo_bytetrack_pose(frames, fps, model_path, PoseJoint, _highest_wrist_above_shoulder)
+            if yt.get("ok"):
+                poses_by_frame_yt: dict[int, dict[str, list[PoseJoint]]] = {}
+                for f_idx, pts in (yt.get("bowler_poses") or {}).items():
+                    poses_by_frame_yt.setdefault(f_idx, {})["bowler"] = pts
+                for f_idx, pts in (yt.get("batsman_poses") or {}).items():
+                    poses_by_frame_yt.setdefault(f_idx, {})["batsman"] = pts
+                if poses_by_frame_yt:
+                    return _finalize_pose_roles(
+                        poses_by_frame_yt, w, h, fps, release_hint_frame, yt.get("mode", "yolov8_bytetrack_cropped_mp")
+                    )
+    except Exception:
+        pass
+
     is_portrait = h > w
 
     # Far-crease ROI (tight center pitch corridor around far stumps so foreground bowler is excluded)
@@ -196,7 +371,7 @@ def analyze_poses_in_frames(
     opts_full = vision.PoseLandmarkerOptions(
         base_options=mp.tasks.BaseOptions(model_asset_path=str(model_path)),
         running_mode=vision.RunningMode.VIDEO,
-        num_poses=2,
+        num_poses=4,
         min_pose_detection_confidence=0.35,
         min_pose_presence_confidence=0.35,
         min_tracking_confidence=0.35,
@@ -214,10 +389,15 @@ def analyze_poses_in_frames(
     arm_votes: list[str] = []
     last_bowler_box: tuple[float, float, float, float] | None = None
     last_bowler_idx = -999
-    peak_release_candidates: list[tuple[int, float, tuple[float, float] | None]] = []
+    peak_release_candidates: list[tuple[int, float, tuple[float, float] | None, str]] = []
 
     max_pose_dim = 640
     last_ts_ms = -1
+    # Pass 1: collect all full-frame detections and build persistent foreground tracks
+    all_detections_by_frame: dict[int, list[list[PoseJoint]]] = {}
+    fg_tracks: list[dict[str, Any]] = []
+    bowler_by_frame: dict[int, list[PoseJoint]] = {}
+
     with vision.PoseLandmarker.create_from_options(opts_full) as lm_full, \
          vision.PoseLandmarker.create_from_options(opts_bat) as lm_bat:
         for idx, frame in enumerate(frames):
@@ -242,25 +422,51 @@ def analyze_poses_in_frames(
                 ]
                 for person in res_full.pose_landmarks
             ]
+            if not detected_people:
+                continue
+            all_detections_by_frame[idx] = detected_people
 
+            for p in detected_people:
+                cx, cy = _person_center(p)
+                bh = _person_bbox_height(p)
+                # Filter out degenerate bottom/side frame-edge artifacts
+                if cy > 0.88 and bh < 0.16:
+                    continue
+                if cx < 0.04 or cx > 0.96:
+                    continue
+                if not (bh >= 0.16 or cy >= 0.45):
+                    continue
+                _side, elev = _highest_wrist_above_shoulder(p)
+                best_t, best_d = None, 0.15
+                for tr in fg_tracks:
+                    if idx - tr["last_f"] <= 15:
+                        d = math.hypot(cx - tr["last_c"][0], cy - tr["last_c"][1])
+                        if d < best_d:
+                            best_d, best_t = d, tr
+                if best_t is None:
+                    best_t = {"items": [], "by_frame": {}, "last_f": idx, "last_c": (cx, cy)}
+                    fg_tracks.append(best_t)
+                best_t["items"].append((idx, cx, cy, bh, elev))
+                best_t["by_frame"][idx] = p
+                best_t["last_f"] = idx
+                best_t["last_c"] = (cx, cy)
+
+        # Pick the single winning bowler track across the whole delivery
+        win_tid = _select_bowler_track_id(fg_tracks)
+        if win_tid is not None:
+            bowler_by_frame = fg_tracks[win_tid]["by_frame"]
+
+        # Pass 2: assign bowler from winning track + batsman from far-crease candidates / zoomed ROI
+        for idx, frame in enumerate(frames):
             frame_roles: dict[str, list[PoseJoint]] = {}
-            if detected_people:
-                # Largest/foreground figure is the bowler; smaller far-crease figure (if any) is batsman
-                scored = sorted(
-                    detected_people,
-                    key=lambda p: _person_bbox_height(p) * 0.7 + _person_center(p)[1] * 0.3,
-                    reverse=True,
-                )
-                primary = scored[0]
-                if _person_bbox_height(primary) >= 0.16 or _person_center(primary)[1] >= 0.45:
-                    frame_roles["bowler"] = primary
-                elif _is_far_crease_candidate(primary):
-                    frame_roles["batsman"] = primary
-
-                for other in scored[1:]:
-                    if _is_far_crease_candidate(other) and "batsman" not in frame_roles:
-                        frame_roles["batsman"] = other
-                        break
+            if idx in bowler_by_frame:
+                frame_roles["bowler"] = bowler_by_frame[idx]
+            for other in all_detections_by_frame.get(idx, []):
+                if other is frame_roles.get("bowler"):
+                    continue
+                if _is_far_crease_candidate(other) and "batsman" not in frame_roles:
+                    frame_roles["batsman"] = other
+                    break
 
             # Stage B: Zoomed far-crease crop (RunningMode.IMAGE) for batsman whenever full-frame missed
             if "batsman" not in frame_roles:
@@ -321,7 +527,7 @@ def analyze_poses_in_frames(
                     arm_votes.append(side)
                 w_idx = LM[f"{side}_wrist"]
                 wrist_px = (b_pts[w_idx].x * w, b_pts[w_idx].y * h) if _vis(b_pts, w_idx) else None
-                peak_release_candidates.append((idx, elev, wrist_px))
+                peak_release_candidates.append((idx, elev, wrist_px, side))
 
                 b_elb = _joint_angle(b_pts, side, "shoulder", "elbow", "wrist", w, h)
                 front_side = "left" if side == "right" else "right"
@@ -351,11 +557,10 @@ def analyze_poses_in_frames(
                     "spine_tilt": spine,
                 })
 
-    detected_arm = max(("right", "left"), key=lambda s: arm_votes.count(s)) if arm_votes else "right"
-
     # Estimate pose release frame from peak wrist elevation
     pose_release_frame = None
     pose_release_wrist = None
+    release_arm = None
     elevated = [c for c in peak_release_candidates if c[1] > 0.06]
     if elevated:
         if release_hint_frame is not None:
@@ -366,6 +571,12 @@ def analyze_poses_in_frames(
         best_rel = max(pool, key=lambda c: c[1])
         pose_release_frame = best_rel[0]
         pose_release_wrist = best_rel[2]
+        # Classify bowling arm directly from the raised arm at peak release (not front-arm run-up frames)
+        release_arm = best_rel[3]
+
+    detected_arm = release_arm if release_arm is not None else (
+        max(("right", "left"), key=lambda s: arm_votes.count(s)) if arm_votes else "right"
+    )
 
     bowler_summary = _summarize_pose_list(
         bowler_metrics_list,

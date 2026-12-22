@@ -49,6 +49,11 @@ const el = {
   speedLabel: document.getElementById("speedLabel"),
   speedChips: document.getElementById("speedChips"),
   downloadVideoBtn: document.getElementById("downloadVideoBtn"),
+  retrimBar: document.getElementById("retrimBar"),
+  trimStartInput: document.getElementById("trimStartInput"),
+  trimEndInput: document.getElementById("trimEndInput"),
+  applyRetrimBtn: document.getElementById("applyRetrimBtn"),
+  retrimHint: document.getElementById("retrimHint"),
   deliveryTypeBadge: document.getElementById("deliveryTypeBadge"),
   metricSpeedCategory: document.getElementById("metricSpeedCategory"),
   metricSpeed: document.getElementById("metricSpeed"),
@@ -240,6 +245,23 @@ el.deselectAllShotsBtn.addEventListener("click", () => {
   document.querySelectorAll(".shot-chk").forEach((c) => (c.checked = false));
 });
 
+function populateTrimBar(shotId) {
+  const srcShot = currentShots.find((s) => s.shot_id === shotId);
+  if (!srcShot || !srcShot.source_video_path) {
+    el.retrimBar.classList.add("hidden");
+    return;
+  }
+  const ts = srcShot.trimmed_timestamps || {};
+  const orig = srcShot.original_timestamps || {};
+  const s0 = ts.trim_start ?? orig.start_sec ?? 0;
+  const s1 = ts.trim_end ?? orig.end_sec ?? 2.5;
+  el.trimStartInput.value = Number(s0).toFixed(2);
+  el.trimEndInput.value = Number(s1).toFixed(2);
+  el.retrimHint.textContent = srcShot.source_duration_sec ? `Source clip: 0.00s – ${srcShot.source_duration_sec}s` : "";
+  el.retrimBar.dataset.shotId = shotId;
+  el.retrimBar.classList.remove("hidden");
+}
+
 function loadShotPreview(shot) {
   el.videoPlaceholder.classList.add("hidden");
   el.mainVideo.src = shot.video_url;
@@ -247,6 +269,7 @@ function loadShotPreview(shot) {
   el.videoTitleLabel.textContent = shot.title;
   el.shotPhaseBadge.textContent = "Trimmed Preview";
   el.downloadVideoBtn.classList.add("hidden");
+  populateTrimBar(shot.shot_id);
   setPlaybackSpeed(parseFloat(el.speedSlider.value));
 }
 
@@ -292,6 +315,47 @@ el.trackAllBtn.addEventListener("click", () => {
   runTracking(currentShots.map((s) => s.shot_id));
 });
 
+el.applyRetrimBtn.addEventListener("click", async () => {
+  const shotId = el.retrimBar.dataset.shotId;
+  if (!shotId) return;
+  const srcShot = currentShots.find((s) => s.shot_id === shotId);
+  if (!srcShot) return;
+
+  el.applyRetrimBtn.disabled = true;
+  el.retrimHint.textContent = "Re-trimming and re-tracking...";
+  try {
+    const res = await fetch("/api/shots/retrim", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        shot_id: shotId,
+        shot: srcShot,
+        start_sec: parseFloat(el.trimStartInput.value),
+        end_sec: parseFloat(el.trimEndInput.value),
+        show_pose: el.showPoseToggle.checked,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) throw new Error(data.detail || data.error || "Re-trim failed");
+
+    const shotIdx = currentShots.findIndex((s) => s.shot_id === shotId);
+    if (shotIdx >= 0) currentShots[shotIdx] = data.shot;
+    renderSegregatedShots(currentShots);
+
+    const trIdx = currentTrackedShots.findIndex((s) => s.shot_id === shotId);
+    if (trIdx >= 0) currentTrackedShots[trIdx] = data.tracked_shot;
+    else currentTrackedShots = [data.tracked_shot];
+    setupTrackedShotsUI(currentTrackedShots, null);
+    displayTrackedShot(data.tracked_shot);
+    el.retrimHint.textContent = "Updated trim & tracked!";
+  } catch (err) {
+    showErrorBanner(err.message);
+    el.retrimHint.textContent = "Re-trim failed";
+  } finally {
+    el.applyRetrimBtn.disabled = false;
+  }
+});
+
 function setupTrackedShotsUI(trackedShots, multiBest) {
   if (!trackedShots.length) return;
   el.shotTabsContainer.innerHTML = "";
@@ -329,6 +393,7 @@ function displayTrackedShot(shot) {
   el.shotPhaseBadge.textContent = (t.quality_status || "tracked").toUpperCase();
   el.downloadVideoBtn.href = shot.download_url || shot.video_url;
   el.downloadVideoBtn.classList.remove("hidden");
+  populateTrimBar(shot.shot_id);
 
   setPlaybackSpeed(parseFloat(el.speedSlider.value));
 

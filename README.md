@@ -1,12 +1,13 @@
 # Cricket Studio (Local Edition)
 
-A **100% free, local** cricket video analysis web app built with **FastAPI**, **OpenCLIP**, **OpenCV**, **MediaPipe PoseLandmarker**, and **FFmpeg** — zero Gemini API, zero cloud keys, and no paid services required.
+A **100% free, local** cricket video analysis web app built with **FastAPI**, **OpenCLIP**, **YOLOv8 + ByteTrack**, **OpenCV**, **MediaPipe PoseLandmarker**, and **FFmpeg** — zero Gemini API, zero cloud keys, and no paid services required.
 
 ## Features
 - **Local Sports Gate (OpenCLIP `ViT-B-32`)**: Checks whether an uploaded video is cricket/sports-related before processing and rejects non-sports videos (`HTTP 400`).
-- **Automatic Shot Segregation (Release → End)**: Detects camera cuts, delivery motion peaks, and bowler release poses to auto-trim individual deliveries into separate clips.
+- **Automatic Shot Segregation + Manual Re-Trim**: Detects scene cuts and bowler overhead release peaks to auto-trim individual deliveries, plus an **Adjust Trim Window (`Start / End` → `Apply Trim & Re-Track`)** bar in the UI.
 - **Ball Tracking & Broadcast Annotations**: Detects **Release**, **Bounce**, **Impact**, estimated **Ball Speed (`km/h` & `mph`)**, and **Seam/Spin Deviation**, rendering trajectory trails, event callouts, HUD overlay, and mini pitch radar into browser-playable **H.264 MP4** videos.
-- **Dual Pose Estimation (Bowler & Batsman)**: Simultaneous MediaPipe tracking for bowling arm, front knee, trunk tilt, and batsman stance/angles.
+- **YOLOv8 + ByteTrack Dual Pose Estimation**: Tracks every person on screen with persistent ByteTrack IDs and runs single-person MediaPipe Pose inside cropped bowler and batsman boxes so skeletons don't lock onto umpires or non-strikers.
+- **Custom Cricket Model Ready (`models/cricket_yolo.pt`)**: Drop in a fine-tuned model trained on your behind-the-bowler data (`training/`) to upgrade ball and stump-hit detection automatically.
 - **Pitch, Bowler & Batsman Analysis**: Interactive 2D Rectangular Pitch Map (`20.12m × 3.05m`) and role-based coaching insights.
 - **Playback Speed & Frame Controls**: Speed presets/slider, frame stepping, and clickable **Release** / **Bounce** / **Impact** jump markers.
 
@@ -80,6 +81,7 @@ python -m tests.test_local_engine
 | `GET` | `/api/samples` | Lists built-in sample clips in `samples/` |
 | `POST` | `/api/shots/detect` | Runs sports gate, segregates deliveries, trims clips |
 | `POST` | `/api/shots/track` | Runs pose + ball tracking + telemetry + H.264 render |
+| `POST` | `/api/shots/retrim` | Manually re-trims a shot window and re-tracks it |
 | `GET` | `/api/history` | Returns saved analysis history (`data/history.json`) |
 | `DELETE` | `/api/history/{history_id}` | Deletes a single history entry |
 | `POST` | `/api/history/clear` | Clears saved history |
@@ -92,8 +94,14 @@ cricket-ai-local/
 ├── backend/
 │   ├── main.py                # FastAPI server, API routes, history storage
 │   ├── vision_classifier.py   # Local OpenCLIP sports gate & scene classifier
-│   ├── pose_biomechanics.py   # MediaPipe dual pose estimation & angles
+│   ├── person_tracker.py      # YOLOv8 + ByteTrack tracker + custom cricket_yolo loader
+│   ├── pose_biomechanics.py   # Cropped & fallback MediaPipe pose + biomechanics
 │   └── cricket_engine.py      # Shot segregation, ball tracking, bounce fit, rendering
+├── training/
+│   ├── data.yaml              # 5-class YOLO dataset config (ball, bowler, batsman, umpire, stumps)
+│   ├── extract_frames.py      # Extract starter frames from sample/input clips
+│   ├── train_cricket_yolo.py  # Fine-tune custom models/cricket_yolo.pt
+│   └── README.md              # Step-by-step free labeling & training guide
 ├── frontend/
 │   ├── index.html             # Minimal web UI layout (no external CDNs)
 │   ├── styles.css             # Styling

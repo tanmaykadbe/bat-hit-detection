@@ -280,6 +280,70 @@ async def track_shots(request: Request) -> JSONResponse:
     })
 
 
+@app.post("/api/shots/retrim")
+async def retrim_shot(request: Request) -> JSONResponse:
+    payload = await request.json()
+    shot_id = payload.get("shot_id")
+    if not shot_id:
+        raise HTTPException(status_code=400, detail="shot_id is required")
+
+    shot_data = payload.get("shot") or SHOTS_STORE.get(shot_id)
+    if not shot_data:
+        raise HTTPException(status_code=404, detail=f"Shot '{shot_id}' not found")
+
+    src_path = shot_data.get("source_video_path")
+    if not src_path or not Path(src_path).exists():
+        raise HTTPException(status_code=400, detail="Original source video unavailable for re-trimming")
+
+    try:
+        start_sec = max(0.0, float(payload.get("start_sec", 0.0)))
+        end_sec = float(payload.get("end_sec", start_sec + 2.0))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid trim timestamps")
+
+    src_dur = float(shot_data.get("source_duration_sec") or 0.0)
+    if src_dur > 0:
+        end_sec = min(src_dur, end_sec)
+        start_sec = min(start_sec, max(0.0, end_sec - 0.6))
+    if end_sec - start_sec < 0.6:
+        raise HTTPException(status_code=400, detail="Trim window must be at least 0.6s")
+
+    dur_sec = round(end_sec - start_sec, 2)
+    trimmed_name = f"{shot_id}_trimmed.mp4"
+    trimmed_path = OUTPUT_DIR / trimmed_name
+    if not engine._ffmpeg_trim(str(src_path), trimmed_path, start_sec, dur_sec):
+        raise HTTPException(status_code=500, detail="Failed to re-trim video segment")
+
+    updated = dict(shot_data)
+    updated["file_path"] = str(trimmed_path)
+    updated["video_url"] = f"/api/video/{trimmed_name}?t={uuid.uuid4().hex[:6]}"
+    updated["trimmed_timestamps"] = {
+        **(shot_data.get("trimmed_timestamps") or {}),
+        "trim_start": round(start_sec, 2),
+        "trim_end": round(end_sec, 2),
+        "duration": dur_sec,
+        "rel_release_sec": round(min(dur_sec * 0.45, max(0.25, dur_sec * 0.35)), 2),
+        "rel_bounce_sec": None,
+        "rel_end_sec": round(max(0.5, dur_sec - 0.35), 2),
+    }
+    updated["original_timestamps"] = {
+        **(shot_data.get("original_timestamps") or {}),
+        "start_sec": round(start_sec, 2),
+        "end_sec": round(end_sec, 2),
+    }
+    SHOTS_STORE[shot_id] = updated
+
+    show_pose = bool(payload.get("show_pose", True))
+    tracked = engine.track_and_annotate_shot(updated, OUTPUT_DIR, show_pose=show_pose)
+    record_history_track([tracked])
+
+    return JSONResponse({
+        "success": True,
+        "shot": updated,
+        "tracked_shot": tracked,
+    })
+
+
 @app.get("/api/history")
 def get_history() -> JSONResponse:
     history = load_history()

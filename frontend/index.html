@@ -170,6 +170,20 @@
                 <a id="downloadVideoBtn" class="ctrl-btn export-btn hidden" href="#" download>Download MP4</a>
               </div>
             </div>
+
+            <div class="retrim-bar hidden" id="retrimBar">
+              <span class="retrim-label">Adjust Trim Window</span>
+              <label class="retrim-field">
+                <span>Start (s)</span>
+                <input type="number" id="trimStartInput" step="0.1" min="0" value="0.0" />
+              </label>
+              <label class="retrim-field">
+                <span>End (s)</span>
+                <input type="number" id="trimEndInput" step="0.1" min="0.6" value="2.5" />
+              </label>
+              <button type="button" class="ctrl-btn primary" id="applyRetrimBtn">Apply Trim &amp; Re-Track</button>
+              <span class="retrim-hint" id="retrimHint">Nudge start/end if a cut missed release or impact</span>
+            </div>
           </div>
         </div>
 

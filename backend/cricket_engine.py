@@ -132,6 +132,14 @@ class LocalCricketEngine:
             cond_p90 = ratio_p90 >= 3.0 and persist >= 13.0 and persist_ratio >= 2.0
             cond_med = d >= 18.0 and ratio_med >= 2.7 and persist >= 19.0 and persist_ratio >= 1.65
             if (cond_p90 or cond_med) and d >= float(np.max(diffs[max(1, i - 2) : min(n, i + 3)])):
+                # Reject mid-delivery false cuts when tone histogram stays consistent and motion was already active
+                h_prev = cv2.calcHist([f_minus], [0], None, [32], [0, 256])
+                h_next = cv2.calcHist([f_plus], [0], None, [32], [0, 256])
+                cv2.normalize(h_prev, h_prev)
+                cv2.normalize(h_next, h_next)
+                hist_corr = float(cv2.compareHist(h_prev, h_next, cv2.HISTCMP_CORREL))
+                if hist_corr >= 0.88 and pre_step >= 5.0:
+                    continue
                 raw_candidates.append((i, d, max(ratio_p90, ratio_med), persist_ratio))
 
         min_gap_s = 1.15 if duration <= 55.0 else 3.0
@@ -253,15 +261,39 @@ class LocalCricketEngine:
         candidate_windows: list[tuple[float, float, float, dict[str, Any] | None]] = []
         if len(scene_clips) >= 2:
             for cs, ce in scene_clips:
-                in_peaks = [p for p in multi_peaks if (cs - 0.1) <= p <= (ce + 0.1)]
-                if (ce - cs) >= 6.0 and len(in_peaks) >= 2:
-                    for k, pk in enumerate(in_peaks):
-                        w0 = cs if k == 0 else round(0.5 * (in_peaks[k - 1] + pk), 2)
-                        w1 = ce if k + 1 == len(in_peaks) else round(0.5 * (pk + in_peaks[k + 1]), 2)
-                        candidate_windows.append((w0, w1, pk, None))
-                else:
-                    pk = clip_action_peaks.get((cs, ce), round(cs + 0.32 * (ce - cs), 2))
-                    candidate_windows.append((cs, ce, pk, None))
+                # Only sub-split a long continuous scene if genuine bowler overhead releases exist inside it
+                if (ce - cs) >= 6.0:
+                    cap_sub = cv2.VideoCapture(video_path)
+                    f_cs = max(0, int(round(cs * fps)))
+                    f_ce = min(total_frames, int(round(ce * fps)))
+                    cap_sub.set(cv2.CAP_PROP_POS_FRAMES, f_cs)
+                    sub_small: list[np.ndarray] = []
+                    for _ in range(max(0, f_ce - f_cs)):
+                        ret_s, fr_s = cap_sub.read()
+                        if not ret_s:
+                            break
+                        fh_s, fw_s = fr_s.shape[:2]
+                        if max(fh_s, fw_s) > 480:
+                            sc_s = 480.0 / float(max(fh_s, fw_s))
+                            fr_s = cv2.resize(
+                                fr_s, (int(round(fw_s * sc_s)) & ~1, int(round(fh_s * sc_s)) & ~1), interpolation=cv2.INTER_AREA
+                            )
+                        sub_small.append(fr_s)
+                    cap_sub.release()
+                    sub_pose_pks = detect_release_peaks_by_pose(sub_small, fps, self.model_path, min_separation_sec=2.5)
+                    if len(sub_pose_pks) >= 2:
+                        for k, pk_info in enumerate(sub_pose_pks):
+                            pk_t = round(cs + float(pk_info["time_sec"]), 2)
+                            w0 = cs if k == 0 else round(max(cs, 0.5 * ((cs + sub_pose_pks[k - 1]["time_sec"]) + pk_t)), 2)
+                            w1 = ce if k + 1 == len(sub_pose_pks) else round(min(ce, 0.5 * (pk_t + (cs + sub_pose_pks[k + 1]["time_sec"]))), 2)
+                            candidate_windows.append((w0, w1, pk_t, pk_info))
+                        continue
+                    elif len(sub_pose_pks) == 1:
+                        pk_t = round(cs + float(sub_pose_pks[0]["time_sec"]), 2)
+                        candidate_windows.append((cs, ce, pk_t, sub_pose_pks[0]))
+                        continue
+                pk = clip_action_peaks.get((cs, ce), round(cs + 0.32 * (ce - cs), 2))
+                candidate_windows.append((cs, ce, pk, None))
         else:
             # Continuous clip: prefer MediaPipe Pose overhead release peaks over generic walk-back motion
             cap_pose = cv2.VideoCapture(video_path)
@@ -342,6 +374,7 @@ class LocalCricketEngine:
                     has_bounce=True,
                     pose_release_frame=pose_rel_f_local,
                     pose_release_wrist=pose_wrist_local,
+                    enable_yolo_ball=False,
                 )
 
                 if f_rel_cv is not None and f_end_cv is not None:
@@ -374,9 +407,9 @@ class LocalCricketEngine:
                     conf = 0.72
                     is_est = True
 
-                # Trim clip strictly around the delivery (release - 1.0s .. end + 1.0s)
+                # Trim clip around the delivery with a minimum post-release tail so impact isn't clipped early
                 trim_start = round(max(w_start, rel_sec - 1.0), 2)
-                trim_end = round(min(w_end, end_sec + 1.0), 2)
+                trim_end = round(min(w_end, max(end_sec + 1.15, rel_sec + 1.65)), 2)
                 if trim_end - trim_start < 1.1:
                     trim_start = round(max(0.0, w_start), 2)
                     trim_end = round(min(duration, max(w_end, trim_start + 1.1)), 2)
@@ -428,6 +461,8 @@ class LocalCricketEngine:
                     "video_url": f"/api/video/{trimmed_filename}",
                     "thumbnail_url": f"/api/video/{thumb_filename}",
                     "file_path": str(trimmed_path),
+                    "source_video_path": video_path,
+                    "source_duration_sec": round(duration, 2),
                     "selected": True,
                 })
         finally:
@@ -684,6 +719,7 @@ class LocalCricketEngine:
         pose_release_wrist: tuple[float, float] | None = None,
         poses_by_frame: dict[int, Any] | None = None,
         _allow_60fps_sub: bool = True,
+        enable_yolo_ball: bool = True,
     ) -> tuple[
         dict[int, tuple[float, float]],
         int | None,
@@ -710,6 +746,7 @@ class LocalCricketEngine:
                 pose_release_wrist=pose_release_wrist,
                 poses_by_frame=sub_poses,
                 _allow_60fps_sub=False,
+                enable_yolo_ball=enable_yolo_ball,
             )
             if sub_rel is not None and sub_end is not None and len(sub_dets) >= 4:
                 mapped_traj: dict[int, tuple[float, float]] = {}
@@ -873,6 +910,21 @@ class LocalCricketEngine:
             return cleaned
 
         candidates_by_frame = _extract_candidates(preserve_pitch_corridor=False, include_red=False)
+
+        # Upgrade ball candidates with trained/HF cricket-ball YOLO detections on [f_search_start..f_search_end]
+        yolo_ball_cands, stump_boxes = ({}, {})
+        if enable_yolo_ball:
+            from .person_tracker import detect_cricket_ball_and_stumps
+
+            yolo_ball_cands, stump_boxes = detect_cricket_ball_and_stumps(
+                frames, coord_scale=sc, f_start=f_search_start, f_end=f_search_end
+            )
+            if yolo_ball_cands:
+                for f_y, y_cands in yolo_ball_cands.items():
+                    if f_search_start <= f_y <= f_search_end:
+                        merged = list(y_cands) + list(candidates_by_frame.get(f_y, []))
+                        candidates_by_frame[f_y] = merged[:18]
+
         best_chain = self._search_ballistic_chain(
             candidates_by_frame, Ww, Hw, fps, eff_rel_sec, f_search_start, f_search_end, is_portrait,
             pose_release_frame=pose_release_frame, pose_release_wrist_scaled=wrist_scaled,
@@ -1971,6 +2023,18 @@ class LocalCricketEngine:
             quality_score=quality_score,
             is_estimated=is_est,
         )
+
+        # Honest confidence check: flag tracks pinned to speed clamps or too few observations
+        spd_val = telemetry.get("speed_kmh")
+        speed_clamped = spd_val is not None and (spd_val <= 68.1 or spd_val >= 153.9)
+        if quality_status == "tracked" and (speed_clamped or obs_count < 4):
+            quality_status = "low_confidence"
+            quality_score = round(min(quality_score, 0.55), 2)
+            is_est = True
+            telemetry["quality_status"] = quality_status
+            telemetry["quality_score"] = quality_score
+            telemetry["is_estimated"] = is_est
+        telemetry["speed_clamped"] = bool(speed_clamped)
 
         # Shift trajectory coordinates back to full frame if cropped
         if has_crop:

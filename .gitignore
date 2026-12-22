@@ -5,16 +5,19 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Runtime uploads, generated outputs & local history
-data/uploads/
-data/outputs/
-data/history.json
+# Runtime inputs, uploads, generated outputs & local history
+data/
 
 # OS & editor files
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+
+# Training artifacts & extracted frames
+training/starter_frames/
+training/dataset/
+training/runs/
 
 # Environment / secrets (none required by this project)
 .env
