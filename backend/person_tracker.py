@@ -67,19 +67,130 @@ def preload_yolo() -> bool:
 
 
 def _crop_with_pad(
-    frame: np.ndarray, x0: float, y0: float, x1: float, y1: float, pad_ratio: float = 0.14
+    frame: np.ndarray, x0: float, y0: float, x1: float, y1: float, pad_ratio: float = 0.18
 ) -> tuple[np.ndarray, int, int, int, int]:
-    """Crop bbox with padding clamped to image bounds."""
+    """Square-centered crop around bbox preserving natural human aspect ratio (no squishing)."""
     h, w = frame.shape[:2]
-    bw = max(4.0, x1 - x0)
-    bh = max(4.0, y1 - y0)
-    px0 = max(0, int(round(x0 - bw * pad_ratio)))
-    py0 = max(0, int(round(y0 - bh * pad_ratio)))
-    px1 = min(w, int(round(x1 + bw * pad_ratio)))
-    py1 = min(h, int(round(y1 + bh * pad_ratio)))
+    bw = max(8.0, x1 - x0)
+    bh = max(8.0, y1 - y0)
+    cx = 0.5 * (x0 + x1)
+    cy = 0.5 * (y0 + y1)
+    half = 0.5 * max(bw, bh) * (1.0 + pad_ratio * 2.0)
+    px0 = max(0, int(round(cx - half)))
+    py0 = max(0, int(round(cy - half)))
+    px1 = min(w, int(round(cx + half)))
+    py1 = min(h, int(round(cy + half)))
     if px1 - px0 < 8 or py1 - py0 < 8:
         return frame[0:1, 0:1], 0, 0, 1, 1
     return frame[py0:py1, px0:px1], px0, py0, px1, py1
+
+
+def _stitch_track_chain(
+    seed_tr: dict[str, Any], all_tracks: dict[int, dict[str, Any]], w: int, h: int
+) -> tuple[list[tuple[int, float, float, float, float]], set[int]]:
+    """Extend a winning bowler track forward/backward when ByteTrack splits IDs due to scale/overlap."""
+    boxes_by_f: dict[int, tuple[int, float, float, float, float]] = {b[0]: b for b in seed_tr["boxes"]}
+    used_tids = {seed_tr["tid"]}
+    changed = True
+    while changed:
+        changed = False
+        ordered = [boxes_by_f[f] for f in sorted(boxes_by_f.keys())]
+        first_b, last_b = ordered[0], ordered[-1]
+        for tid, cand in all_tracks.items():
+            if tid in used_tids or not cand["boxes"]:
+                continue
+            cls_c = cand.get("cls_counts", {})
+            if cls_c.get("umpire", 0) > cls_c.get("bowler", 0) and cls_c.get("umpire", 0) >= 3:
+                continue
+            cb_first, cb_last = cand["boxes"][0], cand["boxes"][-1]
+            gap_fwd = cb_first[0] - last_b[0]
+            if -2 <= gap_fwd <= 12:
+                d_fwd = math.hypot(
+                    0.5 * (cb_first[1] + cb_first[3]) / w - 0.5 * (last_b[1] + last_b[3]) / w,
+                    0.5 * (cb_first[2] + cb_first[4]) / h - 0.5 * (last_b[2] + last_b[4]) / h,
+                )
+                if d_fwd <= 0.16:
+                    for b in cand["boxes"]:
+                        boxes_by_f.setdefault(b[0], b)
+                    used_tids.add(tid)
+                    changed = True
+                    break
+            gap_bwd = first_b[0] - cb_last[0]
+            if -2 <= gap_bwd <= 12:
+                d_bwd = math.hypot(
+                    0.5 * (cb_last[1] + cb_last[3]) / w - 0.5 * (first_b[1] + first_b[3]) / w,
+                    0.5 * (cb_last[2] + cb_last[4]) / h - 0.5 * (first_b[2] + first_b[4]) / h,
+                )
+                if d_bwd <= 0.16:
+                    for b in cand["boxes"]:
+                        boxes_by_f.setdefault(b[0], b)
+                    used_tids.add(tid)
+                    changed = True
+                    break
+    return [boxes_by_f[f] for f in sorted(boxes_by_f.keys())], used_tids
+
+
+def _pose_on_crop_sequence(
+    frames: list[np.ndarray],
+    boxes: list[tuple[int, float, float, float, float]],
+    fps: float,
+    pose_model_path: Path,
+    pose_joint_cls: type,
+    pad_ratio: float,
+    crop_size: int = 320,
+) -> dict[int, list[Any]]:
+    """Run MediaPipe VIDEO mode over aspect-preserving cropped boxes for smooth frame-to-frame pose tracking."""
+    if not boxes:
+        return {}
+    h, w = frames[0].shape[:2]
+    opts_vid = vision.PoseLandmarkerOptions(
+        base_options=mp.tasks.BaseOptions(model_asset_path=str(pose_model_path)),
+        running_mode=vision.RunningMode.VIDEO,
+        num_poses=1,
+        min_pose_detection_confidence=0.20,
+        min_pose_presence_confidence=0.20,
+        min_tracking_confidence=0.20,
+    )
+    out: dict[int, list[Any]] = {}
+    last_ts = -1
+    with vision.PoseLandmarker.create_from_options(opts_vid) as lm:
+        for f_idx, x0, y0, x1, y1 in boxes:
+            crop, cx0, cy0, cx1, cy1 = _crop_with_pad(frames[f_idx], x0, y0, x1, y1, pad_ratio=pad_ratio)
+            if crop.shape[0] < 12 or crop.shape[1] < 12:
+                continue
+            cw, ch = float(cx1 - cx0), float(cy1 - cy0)
+            resized = cv2.resize(crop, (crop_size, crop_size), interpolation=cv2.INTER_LINEAR)
+            rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+            ts = max(last_ts + 1, int(round((f_idx * 1000.0) / max(1.0, fps))))
+            last_ts = ts
+            res = lm.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), ts)
+            if res.pose_landmarks:
+                out[f_idx] = [
+                    pose_joint_cls(
+                        x=(cx0 + float(lm_pt.x) * cw) / float(w),
+                        y=(cy0 + float(lm_pt.y) * ch) / float(h),
+                        visibility=float(getattr(lm_pt, "visibility", 1.0) or 1.0),
+                    )
+                    for lm_pt in res.pose_landmarks[0]
+                ]
+    # Linearly bridge brief 1..4 frame MediaPipe dropouts so skeletons & masks never blink off mid-delivery
+    keys = sorted(out.keys())
+    for ki in range(len(keys) - 1):
+        f0, f1 = keys[ki], keys[ki + 1]
+        gap = f1 - f0
+        if 2 <= gap <= 4:
+            p0, p1 = out[f0], out[f1]
+            for f_mid in range(f0 + 1, f1):
+                alpha = float(f_mid - f0) / float(gap)
+                out[f_mid] = [
+                    pose_joint_cls(
+                        x=(1.0 - alpha) * a.x + alpha * b.x,
+                        y=(1.0 - alpha) * a.y + alpha * b.y,
+                        visibility=min(a.visibility, b.visibility),
+                    )
+                    for a, b in zip(p0, p1)
+                ]
+    return out
 
 
 def _score_bowler_track(tr: dict[str, Any], h: int, w: int) -> float:
@@ -121,10 +232,10 @@ def _score_bowler_track(tr: dict[str, Any], h: int, w: int) -> float:
 
 
 def _score_batsman_track(
-    tr: dict[str, Any], h: int, w: int, is_portrait: bool, bowler_tid: int | None
+    tr: dict[str, Any], h: int, w: int, is_portrait: bool, excluded_tids: set[int]
 ) -> float:
     """Score a persistent ByteTrack person track for being the far-crease striker/batsman."""
-    if tr["tid"] == bowler_tid:
+    if tr["tid"] in excluded_tids:
         return -1e9
     boxes = tr["boxes"]
     if len(boxes) < 4:
@@ -254,64 +365,38 @@ def run_yolo_bytetrack_pose(
                 if elev > tr["max_elev"]:
                     tr["max_elev"] = float(elev)
 
-        # 3. Pick the single winning BOWLER track & single winning BATSMAN track
         bowler_tr = max(tracks.values(), key=lambda tr: _score_bowler_track(tr, h, w))
         bowler_tid = bowler_tr["tid"] if _score_bowler_track(bowler_tr, h, w) > -50.0 else None
 
-        # Fill any skipped even/odd frames for the winning bowler track so overlay is smooth every frame
         bowler_poses: dict[int, list[Any]] = {}
+        bowler_boxes_by_frame: dict[int, tuple[float, float, float, float]] = {}
+        excluded_for_bat: set[int] = set()
         if bowler_tid is not None:
-            for f_idx, x0, y0, x1, y1 in bowler_tr["boxes"]:
-                if f_idx in bowler_tr["poses"]:
-                    bowler_poses[f_idx] = bowler_tr["poses"][f_idx]
-                    continue
-                crop, cx0, cy0, cx1, cy1 = _crop_with_pad(frames[f_idx], x0, y0, x1, y1, pad_ratio=0.16)
-                if crop.shape[0] < 16 or crop.shape[1] < 16:
-                    continue
-                cw, ch = float(cx1 - cx0), float(cy1 - cy0)
-                resized = cv2.resize(crop, (256, 256), interpolation=cv2.INTER_LINEAR)
-                rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
-                res = lm_single.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
-                if res.pose_landmarks:
-                    bowler_poses[f_idx] = [
-                        pose_joint_cls(
-                            x=(cx0 + float(lm.x) * cw) / float(w),
-                            y=(cy0 + float(lm.y) * ch) / float(h),
-                            visibility=float(getattr(lm, "visibility", 1.0) or 1.0),
-                        )
-                        for lm in res.pose_landmarks[0]
-                    ]
+            stitched_bowler_boxes, excluded_for_bat = _stitch_track_chain(bowler_tr, tracks, w, h)
+            bowler_boxes_by_frame = {b[0]: (b[1] / w, b[2] / h, b[3] / w, b[4] / h) for b in stitched_bowler_boxes}
+            bowler_poses = _pose_on_crop_sequence(
+                frames, stitched_bowler_boxes, fps, pose_model_path, pose_joint_cls, pad_ratio=0.18, crop_size=320
+            )
 
-        # Pick winning far-crease BATSMAN track
+        # Pick winning far-crease BATSMAN track (if large enough) — tiny far-crease batsmen use Stage B 384x384 VIDEO ROI
         bat_scored = sorted(
             tracks.values(),
-            key=lambda tr: _score_batsman_track(tr, h, w, is_portrait, bowler_tid),
+            key=lambda tr: _score_batsman_track(tr, h, w, is_portrait, excluded_for_bat),
             reverse=True,
         )
         batsman_poses: dict[int, list[Any]] = {}
-        if bat_scored and _score_batsman_track(bat_scored[0], h, w, is_portrait, bowler_tid) > -50.0:
-            for f_idx, x0, y0, x1, y1 in bat_scored[0]["boxes"]:
-                crop, cx0, cy0, cx1, cy1 = _crop_with_pad(frames[f_idx], x0, y0, x1, y1, pad_ratio=0.20)
-                if crop.shape[0] < 12 or crop.shape[1] < 12:
-                    continue
-                cw, ch = float(cx1 - cx0), float(cy1 - cy0)
-                resized = cv2.resize(crop, (256, 256), interpolation=cv2.INTER_CUBIC)
-                rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
-                res = lm_single.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
-                if res.pose_landmarks:
-                    batsman_poses[f_idx] = [
-                        pose_joint_cls(
-                            x=(cx0 + float(lm.x) * cw) / float(w),
-                            y=(cy0 + float(lm.y) * ch) / float(h),
-                            visibility=float(getattr(lm, "visibility", 1.0) or 1.0),
-                        )
-                        for lm in res.pose_landmarks[0]
-                    ]
+        if bat_scored and _score_batsman_track(bat_scored[0], h, w, is_portrait, excluded_for_bat) > -50.0:
+            avg_bat_bh = sum((b[4] - b[2]) / h for b in bat_scored[0]["boxes"]) / len(bat_scored[0]["boxes"])
+            if avg_bat_bh >= 0.14:
+                batsman_poses = _pose_on_crop_sequence(
+                    frames, bat_scored[0]["boxes"], fps, pose_model_path, pose_joint_cls, pad_ratio=0.22, crop_size=320
+                )
 
     return {
-        "ok": bool(bowler_poses or batsman_poses),
+        "ok": bool(bowler_poses),
         "mode": "custom_cricket_yolo" if is_custom else "yolov8_bytetrack_cropped_mp",
         "bowler_poses": bowler_poses,
+        "bowler_boxes_by_frame": bowler_boxes_by_frame,
         "batsman_poses": batsman_poses,
         "bowler_track_id": bowler_tid,
         "total_tracks": len(tracks),

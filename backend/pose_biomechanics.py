@@ -231,6 +231,38 @@ def _select_bowler_track_id(tracks: list[dict[str, Any]]) -> int | None:
     return best_id
 
 
+def _select_release_peak(
+    candidates: list[tuple[int, float, tuple[float, float] | None, str]],
+    fps: float,
+    release_hint_frame: int | None,
+) -> tuple[int, float, tuple[float, float] | None, str] | None:
+    """Pick the true bowling-arm release peak, preferring the later overhead whip if a front-arm coil peaked just before."""
+    elevated = [c for c in candidates if c[1] > 0.08]
+    if not elevated:
+        elevated = [c for c in candidates if c[1] > 0.06]
+    if not elevated:
+        return None
+
+    if release_hint_frame is not None:
+        near_hint = [c for c in elevated if abs(c[0] - release_hint_frame) <= int(round(0.48 * fps))]
+        pool = near_hint or [c for c in elevated if abs(c[0] - release_hint_frame) <= int(round(0.95 * fps))] or elevated
+    else:
+        pool = elevated
+
+    best_rel = max(pool, key=lambda c: c[1])
+    # If the opposite arm peaks overhead 0.12s..0.55s AFTER an initial high front-arm coil,
+    # the later overhead whip is the true bowling release arm (fixes right/left coil flips).
+    min_dt = max(3, int(round(0.12 * fps)))
+    max_dt = max(8, int(round(0.55 * fps)))
+    later_opp = [
+        c for c in elevated
+        if c[3] != best_rel[3] and min_dt <= (c[0] - best_rel[0]) <= max_dt and c[1] >= max(0.11, best_rel[1] * 0.68)
+    ]
+    if later_opp:
+        return max(later_opp, key=lambda c: c[1])
+    return best_rel
+
+
 def _finalize_pose_roles(
     poses_by_frame: dict[int, dict[str, list[PoseJoint]]],
     w: int,
@@ -282,20 +314,10 @@ def _finalize_pose_roles(
                 "spine_tilt": spine,
             })
 
-    pose_release_frame = None
-    pose_release_wrist = None
-    release_arm = None
-    elevated = [c for c in peak_release_candidates if c[1] > 0.06]
-    if elevated:
-        if release_hint_frame is not None:
-            near_hint = [c for c in elevated if abs(c[0] - release_hint_frame) <= int(round(0.48 * fps))]
-            pool = near_hint or [c for c in elevated if abs(c[0] - release_hint_frame) <= int(round(0.95 * fps))] or elevated
-        else:
-            pool = elevated
-        best_rel = max(pool, key=lambda c: c[1])
-        pose_release_frame = best_rel[0]
-        pose_release_wrist = best_rel[2]
-        release_arm = best_rel[3]
+    best_rel = _select_release_peak(peak_release_candidates, fps, release_hint_frame)
+    pose_release_frame = best_rel[0] if best_rel else None
+    pose_release_wrist = best_rel[2] if best_rel else None
+    release_arm = best_rel[3] if best_rel else None
 
     detected_arm = release_arm if release_arm is not None else (
         max(("right", "left"), key=lambda s: arm_votes.count(s)) if arm_votes else "right"
@@ -339,7 +361,15 @@ def analyze_poses_in_frames(
 
     h, w = frames[0].shape[:2]
 
-    # Primary high-accuracy path: YOLOv8 + ByteTrack + per-player cropped single-person MediaPipe
+    # Primary high-accuracy path: YOLOv8 + ByteTrack for bowler; run zoomed Stage-B ROI whenever batsman wasn't set
+    is_portrait = h > w
+    roi_x0 = int(round((0.39 if not is_portrait else 0.24) * w))
+    roi_x1 = int(round((0.61 if not is_portrait else 0.76) * w))
+    roi_y0 = int(round((0.25 if not is_portrait else 0.16) * h))
+    roi_y1 = int(round((0.54 if not is_portrait else 0.48) * h))
+    roi_w = max(16, roi_x1 - roi_x0)
+    roi_h = max(16, roi_y1 - roi_y0)
+
     try:
         from .person_tracker import is_yolo_available, run_yolo_bytetrack_pose
 
@@ -349,24 +379,61 @@ def analyze_poses_in_frames(
                 poses_by_frame_yt: dict[int, dict[str, list[PoseJoint]]] = {}
                 for f_idx, pts in (yt.get("bowler_poses") or {}).items():
                     poses_by_frame_yt.setdefault(f_idx, {})["bowler"] = pts
-                for f_idx, pts in (yt.get("batsman_poses") or {}).items():
+                bat_poses_yt = yt.get("batsman_poses") or {}
+                for f_idx, pts in bat_poses_yt.items():
                     poses_by_frame_yt.setdefault(f_idx, {})["batsman"] = pts
+
+                # If far-crease batsman wasn't tracked via YOLO (too compact/small), use proven 384x384 Stage-B ROI in VIDEO mode
+                if not bat_poses_yt:
+                    opts_bat_roi = vision.PoseLandmarkerOptions(
+                        base_options=mp.tasks.BaseOptions(model_asset_path=str(model_path)),
+                        running_mode=vision.RunningMode.VIDEO,
+                        num_poses=2,
+                        min_pose_detection_confidence=0.18,
+                        min_pose_presence_confidence=0.18,
+                        min_tracking_confidence=0.18,
+                    )
+                    bowler_boxes = yt.get("bowler_boxes_by_frame") or {}
+                    last_roi_ts = -1
+                    with vision.PoseLandmarker.create_from_options(opts_bat_roi) as lm_bat_roi:
+                        for f_idx, fr in enumerate(frames):
+                            crop = cv2.resize(fr[roi_y0:roi_y1, roi_x0:roi_x1], (384, 384), interpolation=cv2.INTER_CUBIC)
+                            rgb_crop = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB)
+                            ts_b = max(last_roi_ts + 1, int(round((f_idx * 1000.0) / max(1.0, fps))))
+                            last_roi_ts = ts_b
+                            res_bat = lm_bat_roi.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_crop), ts_b)
+                            b_box = bowler_boxes.get(f_idx)
+                            best_bat = None
+                            best_vis = -1
+                            for bat_person in res_bat.pose_landmarks:
+                                mapped_bat = [
+                                    PoseJoint(
+                                        x=(roi_x0 + float(lm.x) * roi_w) / float(w),
+                                        y=(roi_y0 + float(lm.y) * roi_h) / float(h),
+                                        visibility=float(getattr(lm, "visibility", 1.0) or 1.0),
+                                    )
+                                    for lm in bat_person
+                                ]
+                                t_h = _person_bbox_height(mapped_bat)
+                                tx_c, ty_c = _person_center(mapped_bat)
+                                if not (0.04 <= t_h <= 0.22 and 0.36 <= tx_c <= 0.64 and 0.16 <= ty_c <= 0.56):
+                                    continue
+                                if b_box is not None and (b_box[2] - b_box[0]) < 0.6 and (b_box[3] - b_box[1]) > 0.22:
+                                    if (b_box[0] - 0.03) <= tx_c <= (b_box[2] + 0.03) and (b_box[1] - 0.03) <= ty_c <= (b_box[3] + 0.03):
+                                        continue
+                                vs = sum(1 for p in mapped_bat if p.visibility >= MIN_VIS)
+                                if vs > best_vis:
+                                    best_vis = vs
+                                    best_bat = mapped_bat
+                            if best_bat is not None:
+                                poses_by_frame_yt.setdefault(f_idx, {})["batsman"] = best_bat
+
                 if poses_by_frame_yt:
                     return _finalize_pose_roles(
                         poses_by_frame_yt, w, h, fps, release_hint_frame, yt.get("mode", "yolov8_bytetrack_cropped_mp")
                     )
     except Exception:
         pass
-
-    is_portrait = h > w
-
-    # Far-crease ROI (tight center pitch corridor around far stumps so foreground bowler is excluded)
-    roi_x0 = int(round((0.39 if not is_portrait else 0.24) * w))
-    roi_x1 = int(round((0.61 if not is_portrait else 0.76) * w))
-    roi_y0 = int(round((0.25 if not is_portrait else 0.16) * h))
-    roi_y1 = int(round((0.54 if not is_portrait else 0.48) * h))
-    roi_w = max(16, roi_x1 - roi_x0)
-    roi_h = max(16, roi_y1 - roi_y0)
 
     opts_full = vision.PoseLandmarkerOptions(
         base_options=mp.tasks.BaseOptions(model_asset_path=str(model_path)),
