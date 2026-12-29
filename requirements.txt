@@ -11,3 +11,4 @@ pillow>=10.0.0
 httpx2>=0.27.0
 ultralytics>=8.3.0
 lap>=0.5.12
+librosa>=0.11.0

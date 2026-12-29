@@ -23,11 +23,15 @@ from mediapipe.tasks.python import vision
 
 _YOLO_MODEL: Any = None
 _YOLO_IS_CUSTOM = False
-_BALL_YOLO_MODEL: Any = None
+_BALL_YOLO_MODELS: list[tuple[Any, int]] = []
 
 MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
 CUSTOM_CRICKET_WEIGHTS = MODELS_DIR / "cricket_yolo.pt"
 DEFAULT_COCO_WEIGHTS = MODELS_DIR / "yolov8n.pt"
+BALL_YOLO_SPECS: list[tuple[Path, int]] = [
+    (MODELS_DIR / "hf_cricket_ball" / "best.pt", 640),
+    (MODELS_DIR / "yolov8_4k.pt", 832),
+]
 
 
 def is_yolo_available() -> bool:
@@ -248,14 +252,16 @@ def _score_batsman_track(
 
     cxs = [0.5 * (b[1] + b[3]) / w for b in boxes]
     cys = [0.5 * (b[2] + b[4]) / h for b in boxes]
+    bws = [(b[3] - b[1]) / w for b in boxes]
     bhs = [(b[4] - b[2]) / h for b in boxes]
     avg_cx = sum(cxs) / len(cxs)
     avg_cy = sum(cys) / len(cys)
+    avg_bw = sum(bws) / len(bws)
     avg_bh = sum(bhs) / len(bhs)
 
     x_lo, x_hi = (0.28, 0.72) if is_portrait else (0.35, 0.65)
     y_lo, y_hi = (0.14, 0.56) if is_portrait else (0.16, 0.56)
-    if not (x_lo <= avg_cx <= x_hi and y_lo <= avg_cy <= y_hi and 0.04 <= avg_bh <= 0.28):
+    if not (x_lo <= avg_cx <= x_hi and y_lo <= avg_cy <= y_hi and 0.04 <= avg_bh <= 0.28 and avg_bw >= 0.018):
         return -1e9
     # Prefer the most central, persistent compact track in the far-crease corridor
     center_dist = abs(avg_cx - 0.50)
@@ -277,6 +283,7 @@ def run_yolo_bytetrack_pose(
 
     # 1. Run YOLOv8 + ByteTrack across all frames to get persistent person tracks
     tracks: dict[int, dict[str, Any]] = {}
+    person_boxes_by_frame: dict[int, list[tuple[float, float, float, float]]] = {}
     imgsz = 640 if max(h, w) >= 640 else 480
     # Use fresh predictor tracker state per shot so track IDs don't leak between shots
     if hasattr(model, "predictor") and model.predictor is not None:
@@ -314,6 +321,7 @@ def run_yolo_bytetrack_pose(
                 continue
             if cy > 0.90 and bh < 0.16:
                 continue
+            person_boxes_by_frame.setdefault(idx, []).append((x0 / w, y0 / h, x1 / w, y1 / h))
             tr = tracks.setdefault(
                 int(tid),
                 {"tid": int(tid), "boxes": [], "cls_counts": {}, "poses": {}, "max_elev": -1.0},
@@ -398,21 +406,34 @@ def run_yolo_bytetrack_pose(
         "bowler_poses": bowler_poses,
         "bowler_boxes_by_frame": bowler_boxes_by_frame,
         "batsman_poses": batsman_poses,
+        "person_boxes_by_frame": person_boxes_by_frame,
         "bowler_track_id": bowler_tid,
         "total_tracks": len(tracks),
     }
 
 
-def _load_ball_yolo():
-    """Lazy-load custom behind-the-bowler `models/cricket_yolo.pt` weights when present."""
-    global _BALL_YOLO_MODEL
-    if _BALL_YOLO_MODEL is not None:
-        return _BALL_YOLO_MODEL
+def _load_ball_yolo() -> list[tuple[Any, int]]:
+    """Lazy-load all local dedicated cricket-ball YOLO models when present."""
+    global _BALL_YOLO_MODELS
+    if _BALL_YOLO_MODELS:
+        return _BALL_YOLO_MODELS
     from ultralytics import YOLO
 
+    loaded: list[tuple[Any, int]] = []
+    seen_paths: set[Path] = set()
+    candidates = list(BALL_YOLO_SPECS)
     if CUSTOM_CRICKET_WEIGHTS.exists():
-        _BALL_YOLO_MODEL = YOLO(str(CUSTOM_CRICKET_WEIGHTS))
-    return _BALL_YOLO_MODEL
+        candidates.insert(0, (CUSTOM_CRICKET_WEIGHTS, 640))
+    for wpath, imgsz in candidates:
+        res_p = wpath.resolve()
+        if wpath.exists() and res_p not in seen_paths:
+            try:
+                loaded.append((YOLO(str(wpath)), imgsz))
+                seen_paths.add(res_p)
+            except Exception:
+                continue
+    _BALL_YOLO_MODELS = loaded
+    return _BALL_YOLO_MODELS
 
 
 def detect_cricket_ball_and_stumps(
@@ -420,18 +441,18 @@ def detect_cricket_ball_and_stumps(
     coord_scale: float = 1.0,
     f_start: int = 0,
     f_end: int | None = None,
+    pitch_roi_norm: tuple[float, float, float, float] | None = None,
 ) -> tuple[dict[int, list[tuple[float, float, int, float]]], dict[int, tuple[float, float, float, float]]]:
-    """Detect neural `ball` candidates & `stumps` boxes on the active window [f_start..f_end], suppressing static clutter."""
-    if not CUSTOM_CRICKET_WEIGHTS.exists() or not frames_orig:
+    """Detect neural `ball` candidates & `stumps` boxes on [f_start..f_end] (full-frame + zoomed pitch crop), suppressing static clutter."""
+    if not frames_orig:
         return {}, {}
     try:
-        model = _load_ball_yolo()
+        models = _load_ball_yolo()
     except Exception:
         return {}, {}
-    if model is None:
+    if not models:
         return {}, {}
 
-    names = model.names or {}
     h0, w0 = frames_orig[0].shape[:2]
     i0 = max(0, int(f_start))
     i1 = min(len(frames_orig) - 1, int(f_end) if f_end is not None else len(frames_orig) - 1)
@@ -439,57 +460,93 @@ def detect_cricket_ball_and_stumps(
         return {}, {}
 
     subset = frames_orig[i0 : i1 + 1]
-    imgsz = 640
-    results_list = model.predict(subset, imgsz=imgsz, conf=0.18, iou=0.45, batch=min(16, len(subset)), verbose=False)
-
     raw_ball: dict[int, list[tuple[float, float, int, float]]] = {}
     stump_boxes: dict[int, tuple[float, float, float, float]] = {}
 
-    for rel_i, results in enumerate(results_list):
-        f_idx = i0 + rel_i
-        boxes = results.boxes
-        if boxes is None or len(boxes) == 0:
-            continue
-        xyxy = boxes.xyxy.cpu().numpy()
-        confs = boxes.conf.cpu().numpy()
-        clss = boxes.cls.cpu().numpy().astype(int)
-        cands_f: list[tuple[float, float, int, float]] = []
-        best_stump: tuple[float, tuple[float, float, float, float]] | None = None
-        for box, conf, cls_id in zip(xyxy, confs, clss):
-            cls_name = str(names.get(int(cls_id), "")).lower()
-            x0, y0, x1, y1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
-            bw, bh = x1 - x0, y1 - y0
-            if cls_name == "ball":
-                if bh > 0.07 * h0 or bw > 0.07 * w0:
-                    continue
-                cx = 0.5 * (x0 + x1) * coord_scale
-                cy = 0.5 * (y0 + y1) * coord_scale
-                area = max(4, int(round(bw * bh * coord_scale * coord_scale)))
-                cands_f.append((cx, cy, area, float(conf) * 90.0))
-            elif cls_name == "stumps":
-                if best_stump is None or float(conf) > best_stump[0]:
-                    best_stump = (float(conf), (x0 * coord_scale, y0 * coord_scale, x1 * coord_scale, y1 * coord_scale))
-        if cands_f:
-            cands_f.sort(key=lambda x: x[3], reverse=True)
-            raw_ball[f_idx] = cands_f[:8]
-        if best_stump is not None:
-            stump_boxes[f_idx] = best_stump[1]
+    def _merge_cand(cands_f: list[tuple[float, float, int, float]], cx: float, cy: float, area: int, score: float) -> None:
+        for k_i, (ex, ey, _ea, es) in enumerate(cands_f):
+            if math.hypot(cx - ex, cy - ey) <= 10.0:
+                if score > es:
+                    cands_f[k_i] = (cx, cy, area, score)
+                return
+        cands_f.append((cx, cy, area, score))
 
-    # Suppress stationary false positives (e.g. shoes, pads, markers sitting at exact same spot across frames)
+    for model, imgsz in models:
+        names = model.names or {}
+        results_list = model.predict(subset, imgsz=imgsz, conf=0.14, iou=0.45, batch=min(16, len(subset)), verbose=False)
+        for rel_i, results in enumerate(results_list):
+            f_idx = i0 + rel_i
+            boxes = results.boxes
+            if boxes is None or len(boxes) == 0:
+                continue
+            xyxy = boxes.xyxy.cpu().numpy()
+            confs = boxes.conf.cpu().numpy()
+            clss = boxes.cls.cpu().numpy().astype(int)
+            cands_f = raw_ball.setdefault(f_idx, [])
+            best_stump: tuple[float, tuple[float, float, float, float]] | None = None
+            for box, conf, cls_id in zip(xyxy, confs, clss):
+                cls_name = str(names.get(int(cls_id), "")).lower()
+                x0, y0, x1, y1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+                bw, bh = x1 - x0, y1 - y0
+                if cls_name == "ball":
+                    if bw > 0.16 * w0 or bh > 0.18 * h0 or bw < 2.0 or bh < 2.0:
+                        continue
+                    cx = 0.5 * (x0 + x1) * coord_scale
+                    cy = 0.5 * (y0 + y1) * coord_scale
+                    area = max(4, int(round(bw * bh * coord_scale * coord_scale)))
+                    _merge_cand(cands_f, cx, cy, area, float(conf) * 140.0)
+                elif cls_name == "stumps":
+                    if best_stump is None or float(conf) > best_stump[0]:
+                        best_stump = (float(conf), (x0 * coord_scale, y0 * coord_scale, x1 * coord_scale, y1 * coord_scale))
+            if best_stump is not None:
+                stump_boxes[f_idx] = best_stump[1]
+
+    # Zoomed Pitch-Corridor Pass: upscales tiny 3-6px fast balls down the pitch by ~2.5x
+    rx0_n, ry0_n, rx1_n, ry1_n = pitch_roi_norm if pitch_roi_norm else ((0.22, 0.12, 0.78, 0.68) if h0 > w0 else (0.24, 0.14, 0.72, 0.70))
+    px0, py0 = max(0, int(round(rx0_n * w0))), max(0, int(round(ry0_n * h0)))
+    px1, py1 = min(w0, int(round(rx1_n * w0))), min(h0, int(round(ry1_n * h0)))
+    pw, ph = px1 - px0, py1 - py0
+    if pw >= 64 and ph >= 64:
+        crop_sz = 640
+        crops = [cv2.resize(fr[py0:py1, px0:px1], (crop_sz, crop_sz), interpolation=cv2.INTER_CUBIC) for fr in subset]
+        primary_model, _ = models[0]
+        pnames = primary_model.names or {}
+        crop_res = primary_model.predict(crops, imgsz=crop_sz, conf=0.14, iou=0.45, batch=min(16, len(crops)), verbose=False)
+        for rel_i, results in enumerate(crop_res):
+            f_idx = i0 + rel_i
+            boxes = results.boxes
+            if boxes is None or len(boxes) == 0:
+                continue
+            cands_f = raw_ball.setdefault(f_idx, [])
+            for box, conf, cls_id in zip(boxes.xyxy.cpu().numpy(), boxes.conf.cpu().numpy(), boxes.cls.cpu().numpy().astype(int)):
+                if str(pnames.get(int(cls_id), "")).lower() != "ball":
+                    continue
+                bx0, by0, bx1, by1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
+                if (bx1 - bx0) > 0.22 * crop_sz or (by1 - by0) > 0.22 * crop_sz:
+                    continue
+                orig_cx = px0 + (0.5 * (bx0 + bx1) / float(crop_sz)) * pw
+                orig_cy = py0 + (0.5 * (by0 + by1) / float(crop_sz)) * ph
+                cx = orig_cx * coord_scale
+                cy = orig_cy * coord_scale
+                area = max(4, int(round(((bx1 - bx0) / float(crop_sz)) * pw * ((by1 - by0) / float(crop_sz)) * ph * coord_scale * coord_scale)))
+                _merge_cand(cands_f, cx, cy, area, float(conf) * 145.0)
+
+    # Suppress stationary false positives (e.g. shoes, pads, background balls sitting still)
     ball_cands: dict[int, list[tuple[float, float, int, float]]] = {}
     for f_idx, cands in raw_ball.items():
+        cands.sort(key=lambda x: x[3], reverse=True)
         moving = []
         for cx, cy, area, score in cands:
             static_hits = 0
             for other_f, other_cands in raw_ball.items():
                 if abs(other_f - f_idx) >= 3:
-                    if any(abs(cx - oc[0]) <= 5.0 and abs(cy - oc[1]) <= 5.0 for oc in other_cands):
+                    if any(abs(cx - oc[0]) <= 6.0 and abs(cy - oc[1]) <= 6.0 for oc in other_cands):
                         static_hits += 1
                         if static_hits >= 4:
                             break
             if static_hits < 4:
                 moving.append((cx, cy, area, score))
         if moving:
-            ball_cands[f_idx] = moving[:6]
+            ball_cands[f_idx] = moving[:8]
 
     return ball_cands, stump_boxes

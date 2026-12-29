@@ -3,6 +3,11 @@ let currentShots = [];
 let currentTrackedShots = [];
 let activeTrackedShot = null;
 let activeFps = 30;
+let calibMode = false;
+let calibKind = "stumps"; // "stumps" | "pitch4"
+let calibPoints = [];
+const CALIB_LABELS = ["Far-L", "Far-R", "Near-R", "Near-L"];
+const STUMP_CALIB_LABELS = ["Far Stumps Top-L", "Far Stumps Bottom-R", "Near Stumps Top-L (opt.)", "Near Stumps Bottom-R (opt.)"];
 
 const el = {
   dropzone: document.getElementById("dropzone"),
@@ -25,6 +30,7 @@ const el = {
   shotsCard: document.getElementById("shotsCard"),
   shotsCountBadge: document.getElementById("shotsCountBadge"),
   showPoseToggle: document.getElementById("showPoseToggle"),
+  pitchLengthInput: document.getElementById("pitchLengthInput"),
   selectAllShotsBtn: document.getElementById("selectAllShotsBtn"),
   deselectAllShotsBtn: document.getElementById("deselectAllShotsBtn"),
   shotsListContainer: document.getElementById("shotsListContainer"),
@@ -37,7 +43,12 @@ const el = {
   shotPhaseBadge: document.getElementById("shotPhaseBadge"),
   shotTabsContainer: document.getElementById("shotTabsContainer"),
   mainVideo: document.getElementById("mainVideo"),
+  calibOverlay: document.getElementById("calibOverlay"),
   videoPlaceholder: document.getElementById("videoPlaceholder"),
+  calibratePitchBtn: document.getElementById("calibratePitchBtn"),
+  alignStumpsBtn: document.getElementById("alignStumpsBtn"),
+  clearCalibBtn: document.getElementById("clearCalibBtn"),
+  calibStatusText: document.getElementById("calibStatusText"),
   timelineSlider: document.getElementById("timelineSlider"),
   timelineCheckpoints: document.getElementById("timelineCheckpoints"),
   playPauseBtn: document.getElementById("playPauseBtn"),
@@ -66,6 +77,9 @@ const el = {
   metricDeviation: document.getElementById("metricDeviation"),
   metricFlightTime: document.getElementById("metricFlightTime"),
   pitchRadarCanvas: document.getElementById("pitchRadarCanvas"),
+  beehiveCanvas: document.getElementById("beehiveCanvas"),
+  beehiveVerdictBadge: document.getElementById("beehiveVerdictBadge"),
+  pitchDimensionsLabel: document.getElementById("pitchDimensionsLabel"),
   pitchMapCoordBadge: document.getElementById("pitchMapCoordBadge"),
   pitchSurfaceText: document.getElementById("pitchSurfaceText"),
   pitchMapSpotText: document.getElementById("pitchMapSpotText"),
@@ -273,6 +287,18 @@ function loadShotPreview(shot) {
   setPlaybackSpeed(parseFloat(el.speedSlider.value));
 }
 
+function getCalibrationPayload() {
+  if (calibKind === "stumps" && calibPoints.length >= 2) {
+    const far_stumps = [...calibPoints[0], ...calibPoints[1]];
+    const near_stumps = calibPoints.length === 4 ? [...calibPoints[2], ...calibPoints[3]] : null;
+    return { pitch_calibration: null, stump_calibration: { far_stumps, near_stumps } };
+  }
+  if (calibKind === "pitch4" && calibPoints.length === 4) {
+    return { pitch_calibration: calibPoints, stump_calibration: null };
+  }
+  return { pitch_calibration: null, stump_calibration: null };
+}
+
 async function runTracking(shotIds) {
   if (!shotIds.length) return;
   el.trackSelectedBtn.disabled = true;
@@ -280,6 +306,9 @@ async function runTracking(shotIds) {
   el.trackProgressContainer.classList.remove("hidden");
   el.trackProgressBar.style.width = "40%";
   el.trackProgressStatus.textContent = `Tracking ball path & player pose for ${shotIds.length} delivery(s)...`;
+
+  const pitchLengthM = Math.max(10, Math.min(24, parseFloat(el.pitchLengthInput?.value) || 20.12));
+  const calPay = getCalibrationPayload();
 
   try {
     const res = await fetch("/api/shots/track", {
@@ -289,6 +318,8 @@ async function runTracking(shotIds) {
         shot_ids: shotIds,
         shots: currentShots,
         show_pose: el.showPoseToggle.checked,
+        pitch_length_m: pitchLengthM,
+        ...calPay,
       }),
     });
     const data = await res.json();
@@ -323,6 +354,8 @@ el.applyRetrimBtn.addEventListener("click", async () => {
 
   el.applyRetrimBtn.disabled = true;
   el.retrimHint.textContent = "Re-trimming and re-tracking...";
+  const pitchLengthM = Math.max(10, Math.min(24, parseFloat(el.pitchLengthInput?.value) || 20.12));
+  const calPay = getCalibrationPayload();
   try {
     const res = await fetch("/api/shots/retrim", {
       method: "POST",
@@ -333,6 +366,8 @@ el.applyRetrimBtn.addEventListener("click", async () => {
         start_sec: parseFloat(el.trimStartInput.value),
         end_sec: parseFloat(el.trimEndInput.value),
         show_pose: el.showPoseToggle.checked,
+        pitch_length_m: pitchLengthM,
+        ...calPay,
       }),
     });
     const data = await res.json();
@@ -398,21 +433,38 @@ function displayTrackedShot(shot) {
   setPlaybackSpeed(parseFloat(el.speedSlider.value));
 
   el.deliveryTypeBadge.textContent = shot.delivery_type || "Delivery";
+  const isGated = Boolean(t.honest_gated || t.speed_kmh == null);
   el.metricSpeedCategory.textContent = t.speed_category || "--";
-  el.metricSpeed.innerHTML = `${t.speed_kmh ?? "--"} <span class="unit">km/h</span>`;
-  el.metricSpeedMph.textContent = t.speed_mph ? `${t.speed_mph} mph` : "-- mph";
-  const pct = t.speed_kmh ? Math.min(100, Math.max(10, ((t.speed_kmh - 60) / 95) * 100)) : 0;
-  el.metricSpeedBar.style.width = `${pct}%`;
+  if (isGated) {
+    el.metricSpeed.innerHTML = `<span class="unit">Not measured</span>`;
+    el.metricSpeedMph.textContent = t.measurement_method || "Insufficient ball detections";
+    el.metricSpeedBar.style.width = "0%";
+  } else {
+    el.metricSpeed.innerHTML = `${t.speed_kmh} <span class="unit">km/h</span>`;
+    const methodShort = String(t.measurement_method || "").startsWith("3D") ? "3D PnP" : "2D Est.";
+    const offTxt = t.off_pitch_speed_kmh != null ? ` · Off-pitch ${t.off_pitch_speed_kmh} km/h` : "";
+    el.metricSpeedMph.textContent = `${t.speed_mph} mph · ${methodShort}${offTxt}`;
+    const pct = Math.min(100, Math.max(10, ((t.speed_kmh - 60) / 95) * 100));
+    el.metricSpeedBar.style.width = `${pct}%`;
+  }
 
   el.metricLength.textContent = t.pitch_zone || "--";
-  el.metricBounceDist.textContent = t.bounce_distance_m != null ? `Distance: ${t.bounce_distance_m}m from stumps` : "Full Toss (No Bounce)";
+  const relMeta = t.release_height_m != null ? ` · Rel ${t.release_height_m}m high` : "";
+  el.metricBounceDist.textContent = isGated
+    ? "Distance: Not measured"
+    : t.bounce_distance_m != null
+      ? `Distance: ${t.bounce_distance_m}m from stumps${relMeta}`
+      : `Full Toss (No Bounce)${relMeta}`;
   el.metricLine.textContent = t.line || "--";
-  el.metricBatterAction.textContent = `Batter Action: ${t.batter_action || "--"}`;
-  el.metricDeviation.textContent = `${t.deviation_degrees ?? 0}°`;
+  const audioInfo = t.audio_contact || {};
+  const audioSuffix = audioInfo.contact_detected ? " · Bat Hit (Audio)" : "";
+  el.metricBatterAction.textContent = `Batter Action: ${t.batter_action || "--"}${audioSuffix}`;
+  el.metricDeviation.textContent = isGated ? "Not measured" : `${t.deviation_degrees ?? 0}°`;
   el.metricFlightTime.textContent = `Flight: ${t.flight_time_ms ?? "--"} ms`;
 
   renderCheckpoints(t);
   renderPitchRadar(t);
+  renderStumpsBeehive(t);
   renderInsightsAndPose(shot, t);
 }
 
@@ -440,10 +492,11 @@ function renderCheckpoints(t) {
   addTag(t.end_frame, "Impact");
 }
 
-function mapDistanceMetersToPitchY(distM, pitchZone, batCreaseY, bowlCreaseY) {
+function mapDistanceMetersToPitchY(distM, pitchZone, batCreaseY, bowlCreaseY, pitchLen = 20.12) {
   const activeH = batCreaseY - bowlCreaseY;
   if (distM == null || pitchZone === "Full Toss") return batCreaseY - 0.04 * activeH;
-  const d = Math.max(0, Number(distM));
+  const s = (pitchLen || 20.12) / 20.12;
+  const d = Math.max(0, Number(distM)) / s;
   let frac = 0.45;
   if (d < 2.0) frac = (d / 2.0) * 0.15;
   else if (d < 4.0) frac = 0.15 + ((d - 2.0) / 2.0) * 0.18;
@@ -454,14 +507,18 @@ function mapDistanceMetersToPitchY(distM, pitchZone, batCreaseY, bowlCreaseY) {
 }
 
 function renderPitchRadar(telemetry) {
+  const pitchLen = Number(telemetry?.pitch_map?.pitch_length_m || telemetry?.pitch_length_m || el.pitchLengthInput?.value || 20.12);
+  if (el.pitchDimensionsLabel) {
+    el.pitchDimensionsLabel.textContent = `2D Pitch Landing Map (${pitchLen.toFixed(2)}m × 3.05m)`;
+  }
   const ctx = el.pitchRadarCanvas.getContext("2d");
   const W = el.pitchRadarCanvas.width;
   const H = el.pitchRadarCanvas.height;
   ctx.clearRect(0, 0, W, H);
 
-  const pitchW = 210;
-  const pitchH = H - 44;
-  const pitchX = Math.round((W - pitchW) / 2);
+  const pitchW = 190;
+  const pitchH = H - 40;
+  const pitchX = Math.round((W - pitchW) / 2) - 38;
   const pitchY = 22;
   const bowlCreaseY = pitchY + 12;
   const batCreaseY = pitchY + pitchH - 12;
@@ -516,13 +573,13 @@ function renderPitchRadar(telemetry) {
   ctx.moveTo(pitchX - 6, batCreaseY); ctx.lineTo(pitchX + pitchW + 6, batCreaseY);
   ctx.stroke();
 
-  if (telemetry && telemetry.radar_coordinates) {
+  if (telemetry && telemetry.radar_coordinates && !telemetry.honest_gated) {
     const rx = telemetry.radar_coordinates.x ?? 0.5;
     const distM = telemetry.bounce_distance_m;
     const pZone = telemetry.pitch_zone || "Good Length";
     const pMap = telemetry.pitch_map || {};
     const spotX = pitchX + rx * pitchW;
-    const spotY = mapDistanceMetersToPitchY(distM, pZone, batCreaseY, bowlCreaseY);
+    const spotY = mapDistanceMetersToPitchY(distM, pZone, batCreaseY, bowlCreaseY, pitchLen);
     const relX = pitchX + (pMap.release_x_norm ?? 0.4) * pitchW;
     const impX = pitchX + (pMap.impact_x_norm ?? rx) * pitchW;
 
@@ -556,6 +613,74 @@ function renderPitchRadar(telemetry) {
     el.pitchMapSpotText.textContent = "--";
     el.pitchBounceBehaviorText.textContent = "--";
     el.pitchMapMoveText.textContent = "--";
+  }
+}
+
+function renderStumpsBeehive(telemetry) {
+  const canvas = el.beehiveCanvas;
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width;
+  const H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = "#0c0e12";
+  ctx.fillRect(0, 0, W, H);
+
+  // World range at stumps: X in [-0.65m .. +0.65m], Z in [0.0m .. 1.35m]
+  const gndY = H - 24;
+  const topY = 18;
+  const spanZ = 1.35;
+  const spanX = 0.65;
+  const toX = (xm) => W / 2 + (xm / spanX) * (W * 0.44);
+  const toY = (zm) => gndY - (Math.max(0, Math.min(spanZ, zm)) / spanZ) * (gndY - topY);
+
+  // Crease ground line
+  ctx.strokeStyle = "rgba(255,255,255,0.22)";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(18, gndY);
+  ctx.lineTo(W - 18, gndY);
+  ctx.stroke();
+
+  // 3 ICC stumps (0.2286m total width -> +/- 0.1143m, 0.7112m high) + bails
+  const sx = [-0.1143, 0.0, 0.1143];
+  const stumpTopY = toY(0.7112);
+  ctx.strokeStyle = "#f59e0b";
+  ctx.lineWidth = 4;
+  sx.forEach((xm) => {
+    const px = toX(xm);
+    ctx.beginPath();
+    ctx.moveTo(px, gndY);
+    ctx.lineTo(px, stumpTopY);
+    ctx.stroke();
+  });
+  ctx.strokeStyle = "#fde68a";
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.moveTo(toX(-0.1143) - 2, stumpTopY);
+  ctx.lineTo(toX(0.1143) + 2, stumpTopY);
+  ctx.stroke();
+
+  const arr = telemetry?.stumps_arrival;
+  if (!arr || telemetry?.honest_gated) {
+    if (el.beehiveVerdictBadge) el.beehiveVerdictBadge.textContent = telemetry?.honest_gated ? "Not measured" : "--";
+    return;
+  }
+
+  const bx = toX(arr.x_m ?? 0);
+  const by = toY(arr.z_m ?? 0.4);
+  const hit = Boolean(arr.hitting_stumps);
+  ctx.fillStyle = hit ? "rgba(239,68,68,0.28)" : "rgba(56,189,248,0.25)";
+  ctx.beginPath(); ctx.arc(bx, by, 13, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = hit ? "#ef4444" : "#38bdf8";
+  ctx.beginPath(); ctx.arc(bx, by, 6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#f9fafb";
+  ctx.beginPath(); ctx.arc(bx, by, 2.2, 0, Math.PI * 2); ctx.fill();
+
+  if (el.beehiveVerdictBadge) {
+    const estSuffix = arr.estimated ? " (Est.)" : "";
+    el.beehiveVerdictBadge.textContent = `${arr.verdict || "Tracked"}${estSuffix}`;
+    el.beehiveVerdictBadge.style.color = hit ? "#fca5a5" : "#93c5fd";
   }
 }
 
@@ -648,6 +773,174 @@ el.playPauseBtn.addEventListener("click", () => (el.mainVideo.paused ? el.mainVi
 el.mainVideo.addEventListener("play", () => (el.playPauseBtn.textContent = "Pause"));
 el.mainVideo.addEventListener("pause", () => (el.playPauseBtn.textContent = "Play"));
 el.loopToggle.addEventListener("change", () => (el.mainVideo.loop = el.loopToggle.checked));
+
+// 4-Point Pitch Calibration Overlay (Normalized to active rendered video area)
+function getVideoDrawRect(canvasEl, videoEl) {
+  const cw = canvasEl.width;
+  const ch = canvasEl.height;
+  const vw = videoEl.videoWidth || cw;
+  const vh = videoEl.videoHeight || ch;
+  if (!vw || !vh) return { x: 0, y: 0, w: cw, h: ch };
+  const scale = Math.min(cw / vw, ch / vh);
+  const w = vw * scale;
+  const h = vh * scale;
+  return { x: (cw - w) / 2, y: (ch - h) / 2, w, h };
+}
+
+function drawCalibrationOverlay() {
+  const canvas = el.calibOverlay;
+  if (!canvas || (!calibMode && calibPoints.length === 0)) return;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width > 0 && rect.height > 0) {
+    canvas.width = Math.round(rect.width);
+    canvas.height = Math.round(rect.height);
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (!calibMode && calibPoints.length === 0) return;
+
+  const box = getVideoDrawRect(canvas, el.mainVideo);
+  const pxPts = calibPoints.map(([nx, ny]) => [box.x + nx * box.w, box.y + ny * box.h]);
+
+  if (calibKind === "stumps") {
+    const drawStumpBox = (p0, p1, color) => {
+      const x0 = Math.min(p0[0], p1[0]), x1 = Math.max(p0[0], p1[0]);
+      const y0 = Math.min(p0[1], p1[1]), y1 = Math.max(p0[1], p1[1]);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+      // Draw 3 virtual stumps inside box
+      [0.12, 0.50, 0.88].forEach((f) => {
+        const sx = x0 + f * (x1 - x0);
+        ctx.beginPath(); ctx.moveTo(sx, y0); ctx.lineTo(sx, y1); ctx.stroke();
+      });
+    };
+    if (pxPts.length >= 2) drawStumpBox(pxPts[0], pxPts[1], "#10b981");
+    if (pxPts.length === 4) drawStumpBox(pxPts[2], pxPts[3], "#38bdf8");
+    pxPts.forEach(([px, py], i) => {
+      ctx.fillStyle = i < 2 ? "#10b981" : "#38bdf8";
+      ctx.beginPath(); ctx.arc(px, py, 5, 0, Math.PI * 2); ctx.fill();
+    });
+    return;
+  }
+
+  if (pxPts.length >= 2) {
+    ctx.strokeStyle = "#10b981";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(pxPts[0][0], pxPts[0][1]);
+    for (let i = 1; i < pxPts.length; i++) ctx.lineTo(pxPts[i][0], pxPts[i][1]);
+    if (pxPts.length === 4) ctx.closePath();
+    ctx.stroke();
+  }
+  pxPts.forEach(([px, py], i) => {
+    ctx.fillStyle = "#10b981";
+    ctx.beginPath();
+    ctx.arc(px, py, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = "#f9fafb";
+    ctx.font = "600 11px Inter, sans-serif";
+    ctx.fillText(`${i + 1}: ${CALIB_LABELS[i]}`, px + 8, py - 6);
+  });
+}
+
+function updateCalibStatus() {
+  if (calibKind === "stumps") {
+    if (calibMode) {
+      const lbl = STUMP_CALIB_LABELS[calibPoints.length] || "Done";
+      el.calibStatusText.textContent = calibPoints.length < 4
+        ? `Click ${lbl} (${calibPoints.length}/4 — click Done after 2 pts for Far Stumps only)`
+        : "Virtual Stumps aligned (Far + Near). Ready to Track.";
+    } else if (calibPoints.length >= 2) {
+      const tag = calibPoints.length === 4 ? "Far + Near Virtual Stumps" : "Far Virtual Stumps";
+      el.calibStatusText.textContent = `FullTrack 3D Active (${tag} aligned).`;
+    } else {
+      el.calibStatusText.textContent = "Uncalibrated (2D mode). Align Far/Near Stumps or 4 crease corners for 3D gravity physics.";
+    }
+  } else {
+    if (calibMode) {
+      const nextLbl = CALIB_LABELS[calibPoints.length] || "Done";
+      el.calibStatusText.textContent = calibPoints.length < 4
+        ? `Click ${nextLbl} crease corner on video (${calibPoints.length}/4)`
+        : "4/4 corners placed — click Track Selected / Re-Track or Done.";
+    } else if (calibPoints.length === 4) {
+      el.calibStatusText.textContent = "3D Pitch Calibrated (4/4 pts ready for next Track).";
+    } else {
+      el.calibStatusText.textContent = "Uncalibrated (2D mode). Align Far/Near Stumps or 4 crease corners for 3D gravity physics.";
+    }
+  }
+  el.clearCalibBtn.classList.toggle("hidden", calibPoints.length === 0);
+  el.calibOverlay.classList.toggle("hidden", !calibMode);
+  if (el.alignStumpsBtn) {
+    el.alignStumpsBtn.classList.toggle("active", calibMode && calibKind === "stumps");
+    el.alignStumpsBtn.textContent = (calibMode && calibKind === "stumps") ? "Done Stumps" : "Align Stumps";
+  }
+  el.calibratePitchBtn.classList.toggle("active", calibMode && calibKind === "pitch4");
+  el.calibratePitchBtn.textContent = (calibMode && calibKind === "pitch4") ? "Done 4-pt" : "Pitch 4-pt";
+  drawCalibrationOverlay();
+}
+
+if (el.alignStumpsBtn) {
+  el.alignStumpsBtn.addEventListener("click", () => {
+    if (!el.mainVideo.src) {
+      showErrorBanner("Load or select a delivery first so you can align the Virtual Stumps.");
+      return;
+    }
+    el.mainVideo.pause();
+    if (!calibMode || calibKind !== "stumps") {
+      if (calibKind !== "stumps") calibPoints = [];
+      calibKind = "stumps";
+      calibMode = true;
+    } else {
+      calibMode = false;
+    }
+    updateCalibStatus();
+  });
+}
+
+el.calibratePitchBtn.addEventListener("click", () => {
+  if (!el.mainVideo.src) {
+    showErrorBanner("Load or select a delivery first so you can click the 4 crease corners on the video.");
+    return;
+  }
+  el.mainVideo.pause();
+  if (!calibMode || calibKind !== "pitch4") {
+    if (calibKind !== "pitch4") calibPoints = [];
+    calibKind = "pitch4";
+    calibMode = true;
+  } else {
+    calibMode = false;
+  }
+  updateCalibStatus();
+});
+
+el.clearCalibBtn.addEventListener("click", () => {
+  calibPoints = [];
+  calibMode = false;
+  updateCalibStatus();
+});
+
+el.calibOverlay.addEventListener("click", (e) => {
+  if (!calibMode) return;
+  const rect = el.calibOverlay.getBoundingClientRect();
+  el.calibOverlay.width = Math.round(rect.width);
+  el.calibOverlay.height = Math.round(rect.height);
+  const box = getVideoDrawRect(el.calibOverlay, el.mainVideo);
+  const cx = e.clientX - rect.left;
+  const cy = e.clientY - rect.top;
+  const nx = Math.max(0.0, Math.min(1.0, (cx - box.x) / Math.max(1, box.w)));
+  const ny = Math.max(0.0, Math.min(1.0, (cy - box.y) / Math.max(1, box.h)));
+  if (calibPoints.length >= 4) calibPoints = [];
+  calibPoints.push([Number(nx.toFixed(4)), Number(ny.toFixed(4))]);
+  if (calibPoints.length === 4) {
+    calibMode = false;
+  }
+  updateCalibStatus();
+});
+
+window.addEventListener("resize", () => {
+  if (calibMode) drawCalibrationOverlay();
+});
 
 function stepFrame(delta) {
   el.mainVideo.pause();

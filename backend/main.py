@@ -228,6 +228,9 @@ async def track_shots(request: Request) -> JSONResponse:
     payload = await request.json()
     selected_ids = payload.get("shot_ids", [])
     show_pose = bool(payload.get("show_pose", True))
+    pitch_length_m = float(payload.get("pitch_length_m") or 20.12)
+    pitch_calibration = payload.get("pitch_calibration")
+    stump_calibration = payload.get("stump_calibration")
     if not selected_ids:
         raise HTTPException(status_code=400, detail="No shots selected for tracking")
 
@@ -260,7 +263,14 @@ async def track_shots(request: Request) -> JSONResponse:
                 shot_data["file_path"] = str((UPLOAD_DIR / fname).resolve())
 
         try:
-            res = engine.track_and_annotate_shot(shot_data, OUTPUT_DIR, show_pose=show_pose)
+            res = engine.track_and_annotate_shot(
+                shot_data,
+                OUTPUT_DIR,
+                show_pose=show_pose,
+                pitch_length_m=pitch_length_m,
+                pitch_calibration=pitch_calibration,
+                stump_calibration=stump_calibration,
+            )
             tracked_results.append(res)
         except Exception as exc:
             errors.append(f"Error in {sid}: {exc}")
@@ -334,7 +344,17 @@ async def retrim_shot(request: Request) -> JSONResponse:
     SHOTS_STORE[shot_id] = updated
 
     show_pose = bool(payload.get("show_pose", True))
-    tracked = engine.track_and_annotate_shot(updated, OUTPUT_DIR, show_pose=show_pose)
+    pitch_length_m = float(payload.get("pitch_length_m") or 20.12)
+    pitch_calibration = payload.get("pitch_calibration")
+    stump_calibration = payload.get("stump_calibration")
+    tracked = engine.track_and_annotate_shot(
+        updated,
+        OUTPUT_DIR,
+        show_pose=show_pose,
+        pitch_length_m=pitch_length_m,
+        pitch_calibration=pitch_calibration,
+        stump_calibration=stump_calibration,
+    )
     record_history_track([tracked])
 
     return JSONResponse({

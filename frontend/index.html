@@ -98,6 +98,10 @@
               <input type="checkbox" id="showPoseToggle" checked />
               <span>Overlay bowler &amp; batsman pose</span>
             </label>
+            <label class="pitch-len-field" title="Adjust pitch length in meters for net sessions (20.12m = regulation pitch)">
+              <span>Pitch (m)</span>
+              <input type="number" id="pitchLengthInput" step="0.1" min="10" max="24" value="20.12" />
+            </label>
             <div class="bulk-actions">
               <button type="button" class="btn-ghost-sm" id="selectAllShotsBtn">Select all</button>
               <button type="button" class="btn-ghost-sm" id="deselectAllShotsBtn">Clear</button>
@@ -131,6 +135,7 @@
 
           <div class="video-stage">
             <video id="mainVideo" playsinline preload="metadata"></video>
+            <canvas id="calibOverlay" class="calib-overlay hidden"></canvas>
             <div class="video-placeholder" id="videoPlaceholder">
               <p class="placeholder-title">No delivery loaded</p>
               <p class="placeholder-sub">Upload a video or pick a sample clip to isolate deliveries, inspect release speed and bounce telemetry, and review bowler and batsman biomechanics.</p>
@@ -169,6 +174,14 @@
                 </div>
                 <a id="downloadVideoBtn" class="ctrl-btn export-btn hidden" href="#" download>Download MP4</a>
               </div>
+            </div>
+
+            <div class="calib-bar">
+              <span class="retrim-label">FullTrack 3D Calibration (Optional)</span>
+              <button type="button" class="ctrl-btn" id="alignStumpsBtn">Align Stumps</button>
+              <button type="button" class="ctrl-btn" id="calibratePitchBtn">Pitch 4-pt</button>
+              <button type="button" class="ctrl-btn hidden" id="clearCalibBtn">Reset</button>
+              <span class="retrim-hint" id="calibStatusText">Uncalibrated (2D mode). Align Far/Near Stumps or 4 crease corners for 3D gravity physics.</span>
             </div>
 
             <div class="retrim-bar hidden" id="retrimBar">
@@ -226,11 +239,20 @@
 
           <div class="pitch-section">
             <div class="section-bar">
-              <span>2D Pitch Landing Map (20.12m &times; 3.05m)</span>
+              <span id="pitchDimensionsLabel">2D Pitch Landing Map (20.12m &times; 3.05m)</span>
               <span class="pitch-coord-readout" id="pitchMapCoordBadge">Awaiting ball track</span>
             </div>
-            <div class="canvas-frame">
-              <canvas id="pitchRadarCanvas" width="600" height="250"></canvas>
+            <div class="pitch-dual-grid">
+              <div class="canvas-frame">
+                <canvas id="pitchRadarCanvas" width="490" height="245"></canvas>
+              </div>
+              <div class="beehive-card">
+                <div class="beehive-head">
+                  <span>Stumps Beehive</span>
+                  <span class="beehive-verdict" id="beehiveVerdictBadge">--</span>
+                </div>
+                <canvas id="beehiveCanvas" width="240" height="205"></canvas>
+              </div>
             </div>
             <div class="pitch-summary-grid">
               <div class="pitch-stat"><span>Surface</span><strong id="pitchSurfaceText">--</strong></div>

@@ -19,6 +19,9 @@ training/starter_frames/
 training/dataset/
 training/runs/
 
+# Hugging Face download cache metadata
+models/**/.cache/
+
 # Environment / secrets (none required by this project)
 .env
 .env.*

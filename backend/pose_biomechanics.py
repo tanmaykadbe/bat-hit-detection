@@ -78,6 +78,11 @@ def _person_bbox_height(pts: list[PoseJoint]) -> float:
     return (max(ys) - min(ys)) if len(ys) >= 4 else 0.0
 
 
+def _person_bbox_width(pts: list[PoseJoint]) -> float:
+    xs = [p.x for p in pts if p.visibility >= MIN_VIS]
+    return (max(xs) - min(xs)) if len(xs) >= 4 else 0.0
+
+
 def _person_center(pts: list[PoseJoint]) -> tuple[float, float]:
     xs = [p.x for p in pts if p.visibility >= MIN_VIS]
     ys = [p.y for p in pts if p.visibility >= MIN_VIS]
@@ -105,7 +110,8 @@ def _is_far_crease_candidate(pts: list[PoseJoint]) -> bool:
     """True when pose sits in the upper-center batting crease zone and is smaller than foreground bowler."""
     cx, cy = _person_center(pts)
     bh = _person_bbox_height(pts)
-    return (0.28 <= cx <= 0.72) and (0.14 <= cy <= 0.62) and (0.04 <= bh <= 0.34)
+    bw = _person_bbox_width(pts)
+    return (0.28 <= cx <= 0.72) and (0.14 <= cy <= 0.62) and (0.04 <= bh <= 0.34) and (bw >= 0.018)
 
 
 def _select_foreground_bowler(
@@ -415,8 +421,9 @@ def analyze_poses_in_frames(
                                     for lm in bat_person
                                 ]
                                 t_h = _person_bbox_height(mapped_bat)
+                                t_w = _person_bbox_width(mapped_bat)
                                 tx_c, ty_c = _person_center(mapped_bat)
-                                if not (0.04 <= t_h <= 0.22 and 0.36 <= tx_c <= 0.64 and 0.16 <= ty_c <= 0.56):
+                                if not (0.04 <= t_h <= 0.22 and t_w >= 0.018 and 0.36 <= tx_c <= 0.64 and 0.16 <= ty_c <= 0.56):
                                     continue
                                 if b_box is not None and (b_box[2] - b_box[0]) < 0.6 and (b_box[3] - b_box[1]) > 0.22:
                                     if (b_box[0] - 0.03) <= tx_c <= (b_box[2] + 0.03) and (b_box[1] - 0.03) <= ty_c <= (b_box[3] + 0.03):
@@ -429,9 +436,11 @@ def analyze_poses_in_frames(
                                 poses_by_frame_yt.setdefault(f_idx, {})["batsman"] = best_bat
 
                 if poses_by_frame_yt:
-                    return _finalize_pose_roles(
+                    out_yt = _finalize_pose_roles(
                         poses_by_frame_yt, w, h, fps, release_hint_frame, yt.get("mode", "yolov8_bytetrack_cropped_mp")
                     )
+                    out_yt["person_boxes_by_frame"] = yt.get("person_boxes_by_frame", {})
+                    return out_yt
     except Exception:
         pass
 
@@ -568,9 +577,10 @@ def analyze_poses_in_frames(
                         for lm in bat_person
                     ]
                     t_h = _person_bbox_height(mapped_bat)
+                    t_w = _person_bbox_width(mapped_bat)
                     tx_c, ty_c = _person_center(mapped_bat)
                     # Far-crease batsman is compact (<= 22% of frame height) and centered in pitch corridor
-                    if not (0.04 <= t_h <= 0.22 and 0.36 <= tx_c <= 0.64 and 0.16 <= ty_c <= 0.56):
+                    if not (0.04 <= t_h <= 0.22 and t_w >= 0.018 and 0.36 <= tx_c <= 0.64 and 0.16 <= ty_c <= 0.56):
                         continue
                     if b_box is not None and b_h > 0.22:
                         if b_box[0] <= tx_c <= b_box[2] and b_box[1] <= ty_c <= b_box[3]:
