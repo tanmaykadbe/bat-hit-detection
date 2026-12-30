@@ -3,11 +3,8 @@ let currentShots = [];
 let currentTrackedShots = [];
 let activeTrackedShot = null;
 let activeFps = 30;
-let calibMode = false;
-let calibKind = "stumps"; // "stumps" | "pitch4"
-let calibPoints = [];
-const CALIB_LABELS = ["Far-L", "Far-R", "Near-R", "Near-L"];
-const STUMP_CALIB_LABELS = ["Far Stumps Top-L", "Far Stumps Bottom-R", "Near Stumps Top-L (opt.)", "Near Stumps Bottom-R (opt.)"];
+let manualRelFrame = null;
+let manualArrFrame = null;
 
 const el = {
   dropzone: document.getElementById("dropzone"),
@@ -43,12 +40,12 @@ const el = {
   shotPhaseBadge: document.getElementById("shotPhaseBadge"),
   shotTabsContainer: document.getElementById("shotTabsContainer"),
   mainVideo: document.getElementById("mainVideo"),
-  calibOverlay: document.getElementById("calibOverlay"),
   videoPlaceholder: document.getElementById("videoPlaceholder"),
-  calibratePitchBtn: document.getElementById("calibratePitchBtn"),
-  alignStumpsBtn: document.getElementById("alignStumpsBtn"),
-  clearCalibBtn: document.getElementById("clearCalibBtn"),
-  calibStatusText: document.getElementById("calibStatusText"),
+  timingBar: document.getElementById("timingBar"),
+  markReleaseBtn: document.getElementById("markReleaseBtn"),
+  markArrivalBtn: document.getElementById("markArrivalBtn"),
+  resetTimingBtn: document.getElementById("resetTimingBtn"),
+  timingStatusText: document.getElementById("timingStatusText"),
   timelineSlider: document.getElementById("timelineSlider"),
   timelineCheckpoints: document.getElementById("timelineCheckpoints"),
   playPauseBtn: document.getElementById("playPauseBtn"),
@@ -66,26 +63,20 @@ const el = {
   applyRetrimBtn: document.getElementById("applyRetrimBtn"),
   retrimHint: document.getElementById("retrimHint"),
   deliveryTypeBadge: document.getElementById("deliveryTypeBadge"),
+  metricBatVerdictBadge: document.getElementById("metricBatVerdictBadge"),
+  metricBatContactMain: document.getElementById("metricBatContactMain"),
+  metricBatContactConf: document.getElementById("metricBatContactConf"),
+  jumpImpactBtn: document.getElementById("jumpImpactBtn"),
   metricSpeedCategory: document.getElementById("metricSpeedCategory"),
   metricSpeed: document.getElementById("metricSpeed"),
   metricSpeedMph: document.getElementById("metricSpeedMph"),
   metricSpeedBar: document.getElementById("metricSpeedBar"),
-  metricLength: document.getElementById("metricLength"),
-  metricBounceDist: document.getElementById("metricBounceDist"),
-  metricLine: document.getElementById("metricLine"),
+  metricBowlerArm: document.getElementById("metricBowlerArm"),
+  metricReleaseTime: document.getElementById("metricReleaseTime"),
   metricBatterAction: document.getElementById("metricBatterAction"),
-  metricDeviation: document.getElementById("metricDeviation"),
   metricFlightTime: document.getElementById("metricFlightTime"),
-  pitchRadarCanvas: document.getElementById("pitchRadarCanvas"),
-  beehiveCanvas: document.getElementById("beehiveCanvas"),
-  beehiveVerdictBadge: document.getElementById("beehiveVerdictBadge"),
-  pitchDimensionsLabel: document.getElementById("pitchDimensionsLabel"),
-  pitchMapCoordBadge: document.getElementById("pitchMapCoordBadge"),
-  pitchSurfaceText: document.getElementById("pitchSurfaceText"),
-  pitchMapSpotText: document.getElementById("pitchMapSpotText"),
-  pitchBounceBehaviorText: document.getElementById("pitchBounceBehaviorText"),
-  pitchMapMoveText: document.getElementById("pitchMapMoveText"),
-  pitchRecLine: document.getElementById("pitchRecLine"),
+  batEvidenceMeta: document.getElementById("batEvidenceMeta"),
+  batSignalsList: document.getElementById("batSignalsList"),
   multiShotBestCard: document.getElementById("multiShotBestCard"),
   bestOverallTitle: document.getElementById("bestOverallTitle"),
   bestOverallWhy: document.getElementById("bestOverallWhy"),
@@ -116,7 +107,6 @@ const el = {
 async function init() {
   await loadSamples();
   await refreshHistoryCount();
-  renderPitchRadar(null);
 }
 
 async function loadSamples() {
@@ -288,15 +278,7 @@ function loadShotPreview(shot) {
 }
 
 function getCalibrationPayload() {
-  if (calibKind === "stumps" && calibPoints.length >= 2) {
-    const far_stumps = [...calibPoints[0], ...calibPoints[1]];
-    const near_stumps = calibPoints.length === 4 ? [...calibPoints[2], ...calibPoints[3]] : null;
-    return { pitch_calibration: null, stump_calibration: { far_stumps, near_stumps } };
-  }
-  if (calibKind === "pitch4" && calibPoints.length === 4) {
-    return { pitch_calibration: calibPoints, stump_calibration: null };
-  }
-  return { pitch_calibration: null, stump_calibration: null };
+  return {};
 }
 
 async function runTracking(shotIds) {
@@ -305,10 +287,9 @@ async function runTracking(shotIds) {
   el.trackAllBtn.disabled = true;
   el.trackProgressContainer.classList.remove("hidden");
   el.trackProgressBar.style.width = "40%";
-  el.trackProgressStatus.textContent = `Tracking ball path & player pose for ${shotIds.length} delivery(s)...`;
+  el.trackProgressStatus.textContent = `Analyzing bat contact, speed & player pose for ${shotIds.length} delivery(s)...`;
 
   const pitchLengthM = Math.max(10, Math.min(24, parseFloat(el.pitchLengthInput?.value) || 20.12));
-  const calPay = getCalibrationPayload();
 
   try {
     const res = await fetch("/api/shots/track", {
@@ -319,7 +300,6 @@ async function runTracking(shotIds) {
         shots: currentShots,
         show_pose: el.showPoseToggle.checked,
         pitch_length_m: pitchLengthM,
-        ...calPay,
       }),
     });
     const data = await res.json();
@@ -420,51 +400,78 @@ function displayTrackedShot(shot) {
   activeTrackedShot = shot;
   activeFps = shot.fps || 30;
   const t = shot.telemetry || {};
+  const bc = t.bat_contact || {};
 
   el.videoPlaceholder.classList.add("hidden");
   el.mainVideo.src = `${shot.video_url}?t=${Date.now()}`;
   el.mainVideo.loop = el.loopToggle.checked;
   el.videoTitleLabel.textContent = shot.title || "Tracked Delivery";
-  el.shotPhaseBadge.textContent = (t.quality_status || "tracked").toUpperCase();
+  el.shotPhaseBadge.textContent = (bc.verdict || t.quality_status || "analyzed").toUpperCase();
   el.downloadVideoBtn.href = shot.download_url || shot.video_url;
   el.downloadVideoBtn.classList.remove("hidden");
   populateTrimBar(shot.shot_id);
 
+  manualRelFrame = t.release_frame ?? null;
+  manualArrFrame = bc.impact_frame ?? t.end_frame ?? null;
+  el.timingBar.classList.remove("hidden");
+  el.timingStatusText.textContent = `Auto timing: Release F${manualRelFrame ?? "-"} -> Impact F${manualArrFrame ?? "-"}`;
+
   setPlaybackSpeed(parseFloat(el.speedSlider.value));
 
   el.deliveryTypeBadge.textContent = shot.delivery_type || "Delivery";
+
+  // Bat Contact Verdict Card
+  const verdict = String(bc.verdict || "UNCERTAIN");
+  const cls = verdict === "HIT BAT" ? "hit" : verdict === "NO BAT HIT" ? "miss" : "uncertain";
+  el.metricBatVerdictBadge.className = `bat-verdict-pill ${cls}`;
+  el.metricBatVerdictBadge.textContent = verdict;
+  el.metricBatContactMain.textContent = verdict === "HIT BAT" ? "Ball Hit Bat" : verdict === "NO BAT HIT" ? "Missed / No Hit" : "Uncertain";
+  el.metricBatContactConf.textContent = bc.confidence_pct != null ? `${bc.confidence_pct}% confidence @ ${bc.impact_time_sec ?? "--"}s` : "Confidence: --";
+  if (bc.impact_frame != null) {
+    el.jumpImpactBtn.classList.remove("hidden");
+    el.jumpImpactBtn.onclick = () => {
+      el.mainVideo.pause();
+      const dur = Number.isFinite(el.mainVideo.duration) ? el.mainVideo.duration : 2.5;
+      el.mainVideo.currentTime = Math.max(0, Math.min(dur, bc.impact_frame / activeFps));
+    };
+  } else {
+    el.jumpImpactBtn.classList.add("hidden");
+  }
+
+  // Bat Contact Visual Evidence Pills
+  el.batSignalsList.innerHTML = "";
+  const pills = [...(bc.signals || [])];
+  if (bc.bat_detected_frames != null) pills.push(`Bat frames: ${bc.bat_detected_frames}`);
+  if (bc.ball_roi_frames != null) pills.push(`Crease ball detections: ${bc.ball_roi_frames}`);
+  if (!pills.length) pills.push("No clear crease signals found");
+  pills.forEach((txt) => {
+    const sp = document.createElement("span");
+    sp.className = "signal-pill";
+    sp.textContent = txt;
+    el.batSignalsList.appendChild(sp);
+  });
+
+  // Ball Speed Tile
   const isGated = Boolean(t.honest_gated || t.speed_kmh == null);
   el.metricSpeedCategory.textContent = t.speed_category || "--";
   if (isGated) {
     el.metricSpeed.innerHTML = `<span class="unit">Not measured</span>`;
-    el.metricSpeedMph.textContent = t.measurement_method || "Insufficient ball detections";
+    el.metricSpeedMph.textContent = "Use Mark Release / Arrival below";
     el.metricSpeedBar.style.width = "0%";
   } else {
     el.metricSpeed.innerHTML = `${t.speed_kmh} <span class="unit">km/h</span>`;
-    const methodShort = String(t.measurement_method || "").startsWith("3D") ? "3D PnP" : "2D Est.";
-    const offTxt = t.off_pitch_speed_kmh != null ? ` · Off-pitch ${t.off_pitch_speed_kmh} km/h` : "";
-    el.metricSpeedMph.textContent = `${t.speed_mph} mph · ${methodShort}${offTxt}`;
+    el.metricSpeedMph.textContent = `${t.speed_mph} mph · Silent Timing`;
     const pct = Math.min(100, Math.max(10, ((t.speed_kmh - 60) / 95) * 100));
     el.metricSpeedBar.style.width = `${pct}%`;
   }
 
-  el.metricLength.textContent = t.pitch_zone || "--";
-  const relMeta = t.release_height_m != null ? ` · Rel ${t.release_height_m}m high` : "";
-  el.metricBounceDist.textContent = isGated
-    ? "Distance: Not measured"
-    : t.bounce_distance_m != null
-      ? `Distance: ${t.bounce_distance_m}m from stumps${relMeta}`
-      : `Full Toss (No Bounce)${relMeta}`;
-  el.metricLine.textContent = t.line || "--";
-  const audioInfo = t.audio_contact || {};
-  const audioSuffix = audioInfo.contact_detected ? " · Bat Hit (Audio)" : "";
-  el.metricBatterAction.textContent = `Batter Action: ${t.batter_action || "--"}${audioSuffix}`;
-  el.metricDeviation.textContent = isGated ? "Not measured" : `${t.deviation_degrees ?? 0}°`;
+  // Bowling Arm & Batter Action Tiles
+  el.metricBowlerArm.textContent = t.bowler_arm || "--";
+  el.metricReleaseTime.textContent = t.release_frame != null ? `Release: ${(t.release_frame / activeFps).toFixed(2)}s (F${t.release_frame})` : "Release: --";
+  el.metricBatterAction.textContent = t.batter_action || "--";
   el.metricFlightTime.textContent = `Flight: ${t.flight_time_ms ?? "--"} ms`;
 
   renderCheckpoints(t);
-  renderPitchRadar(t);
-  renderStumpsBeehive(t);
   renderInsightsAndPose(shot, t);
 }
 
@@ -488,200 +495,8 @@ function renderCheckpoints(t) {
     el.timelineCheckpoints.appendChild(btn);
   };
   addTag(t.release_frame, "Release");
-  addTag(t.bounce_frame, "Bounce");
-  addTag(t.end_frame, "Impact");
-}
-
-function mapDistanceMetersToPitchY(distM, pitchZone, batCreaseY, bowlCreaseY, pitchLen = 20.12) {
-  const activeH = batCreaseY - bowlCreaseY;
-  if (distM == null || pitchZone === "Full Toss") return batCreaseY - 0.04 * activeH;
-  const s = (pitchLen || 20.12) / 20.12;
-  const d = Math.max(0, Number(distM)) / s;
-  let frac = 0.45;
-  if (d < 2.0) frac = (d / 2.0) * 0.15;
-  else if (d < 4.0) frac = 0.15 + ((d - 2.0) / 2.0) * 0.18;
-  else if (d < 7.0) frac = 0.33 + ((d - 4.0) / 3.0) * 0.27;
-  else if (d < 9.5) frac = 0.60 + ((d - 7.0) / 2.5) * 0.20;
-  else frac = 0.80 + Math.min(0.16, ((d - 9.5) / 6.0) * 0.16);
-  return batCreaseY - frac * activeH;
-}
-
-function renderPitchRadar(telemetry) {
-  const pitchLen = Number(telemetry?.pitch_map?.pitch_length_m || telemetry?.pitch_length_m || el.pitchLengthInput?.value || 20.12);
-  if (el.pitchDimensionsLabel) {
-    el.pitchDimensionsLabel.textContent = `2D Pitch Landing Map (${pitchLen.toFixed(2)}m × 3.05m)`;
-  }
-  const ctx = el.pitchRadarCanvas.getContext("2d");
-  const W = el.pitchRadarCanvas.width;
-  const H = el.pitchRadarCanvas.height;
-  ctx.clearRect(0, 0, W, H);
-
-  const pitchW = 190;
-  const pitchH = H - 40;
-  const pitchX = Math.round((W - pitchW) / 2) - 38;
-  const pitchY = 22;
-  const bowlCreaseY = pitchY + 12;
-  const batCreaseY = pitchY + pitchH - 12;
-  const activeH = batCreaseY - bowlCreaseY;
-
-  ctx.fillStyle = "#0c0e12";
-  ctx.fillRect(0, 0, W, H);
-  ctx.fillStyle = "#141820";
-  ctx.fillRect(pitchX, pitchY, pitchW, pitchH);
-  ctx.strokeStyle = "rgba(255,255,255,0.16)";
-  ctx.lineWidth = 1;
-  ctx.strokeRect(pitchX, pitchY, pitchW, pitchH);
-
-  // Subtle stump guide line down the center
-  ctx.strokeStyle = "rgba(255,255,255,0.06)";
-  ctx.setLineDash([3, 4]);
-  ctx.beginPath();
-  ctx.moveTo(pitchX + pitchW / 2, pitchY);
-  ctx.lineTo(pitchX + pitchW / 2, pitchY + pitchH);
-  ctx.stroke();
-  ctx.setLineDash([]);
-
-  const zones = [
-    { name: "YORKER (0-2m)", ratio: 0.15, color: "rgba(16,185,129,0.08)", textCol: "#6ee7b7" },
-    { name: "FULL (2-4m)", ratio: 0.18, color: "rgba(56,189,248,0.07)", textCol: "#93c5fd" },
-    { name: "GOOD LENGTH (4-7m)", ratio: 0.27, color: "rgba(251,191,36,0.07)", textCol: "#fcd34d" },
-    { name: "SHORT (7-9.5m)", ratio: 0.20, color: "rgba(251,146,60,0.07)", textCol: "#fdba74" },
-    { name: "BOUNCER (9.5m+)", ratio: 0.20, color: "rgba(248,113,113,0.07)", textCol: "#fca5a5" },
-  ];
-  let curY = batCreaseY;
-  zones.forEach((z) => {
-    const zh = activeH * z.ratio;
-    const zTop = curY - zh;
-    ctx.fillStyle = z.color;
-    ctx.fillRect(pitchX, zTop, pitchW, zh);
-    ctx.strokeStyle = "rgba(255,255,255,0.05)";
-    ctx.beginPath();
-    ctx.moveTo(pitchX, zTop);
-    ctx.lineTo(pitchX + pitchW, zTop);
-    ctx.stroke();
-    ctx.fillStyle = z.textCol;
-    ctx.font = "500 10px Inter, -apple-system, sans-serif";
-    ctx.textAlign = "left";
-    ctx.fillText(z.name, pitchX + pitchW + 14, zTop + zh / 2 + 3.5);
-    curY = zTop;
-  });
-
-  ctx.strokeStyle = "rgba(243,244,246,0.55)";
-  ctx.lineWidth = 1.2;
-  ctx.beginPath();
-  ctx.moveTo(pitchX - 6, bowlCreaseY); ctx.lineTo(pitchX + pitchW + 6, bowlCreaseY);
-  ctx.moveTo(pitchX - 6, batCreaseY); ctx.lineTo(pitchX + pitchW + 6, batCreaseY);
-  ctx.stroke();
-
-  if (telemetry && telemetry.radar_coordinates && !telemetry.honest_gated) {
-    const rx = telemetry.radar_coordinates.x ?? 0.5;
-    const distM = telemetry.bounce_distance_m;
-    const pZone = telemetry.pitch_zone || "Good Length";
-    const pMap = telemetry.pitch_map || {};
-    const spotX = pitchX + rx * pitchW;
-    const spotY = mapDistanceMetersToPitchY(distM, pZone, batCreaseY, bowlCreaseY, pitchLen);
-    const relX = pitchX + (pMap.release_x_norm ?? 0.4) * pitchW;
-    const impX = pitchX + (pMap.impact_x_norm ?? rx) * pitchW;
-
-    ctx.strokeStyle = "rgba(229,231,235,0.65)";
-    ctx.lineWidth = 1.8;
-    ctx.setLineDash([4, 3]);
-    ctx.beginPath(); ctx.moveTo(relX, bowlCreaseY); ctx.lineTo(spotX, spotY); ctx.stroke();
-    ctx.setLineDash([]);
-
-    ctx.strokeStyle = "rgba(16,185,129,0.9)";
-    ctx.lineWidth = 1.8;
-    ctx.beginPath(); ctx.moveTo(spotX, spotY); ctx.lineTo(impX, batCreaseY); ctx.stroke();
-
-    ctx.fillStyle = "rgba(16,185,129,0.22)";
-    ctx.beginPath(); ctx.arc(spotX, spotY, 11, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = "#10b981";
-    ctx.beginPath(); ctx.arc(spotX, spotY, 5.5, 0, Math.PI * 2); ctx.fill();
-    ctx.fillStyle = "#f9fafb";
-    ctx.beginPath(); ctx.arc(spotX, spotY, 2.2, 0, Math.PI * 2); ctx.fill();
-
-    const pa = telemetry.pitch_analysis || {};
-    el.pitchMapCoordBadge.textContent = distM != null ? `Landed ${distM}m from Stumps • ${telemetry.line}` : `Full Toss • ${telemetry.line}`;
-    el.pitchSurfaceText.textContent = pa.surface_type || "--";
-    el.pitchMapSpotText.textContent = distM != null ? `${pZone} (${distM}m)` : "Full Toss";
-    el.pitchBounceBehaviorText.textContent = pa.bounce_behavior || "--";
-    el.pitchMapMoveText.textContent = pa.seam_turn_rating || `${telemetry.deviation_degrees ?? 0}°`;
-    el.pitchRecLine.textContent = `Pitch Insight: ${pa.recommended_length || ""}`;
-  } else {
-    el.pitchMapCoordBadge.textContent = "Awaiting Ball Track";
-    el.pitchSurfaceText.textContent = "--";
-    el.pitchMapSpotText.textContent = "--";
-    el.pitchBounceBehaviorText.textContent = "--";
-    el.pitchMapMoveText.textContent = "--";
-  }
-}
-
-function renderStumpsBeehive(telemetry) {
-  const canvas = el.beehiveCanvas;
-  if (!canvas) return;
-  const ctx = canvas.getContext("2d");
-  const W = canvas.width;
-  const H = canvas.height;
-  ctx.clearRect(0, 0, W, H);
-  ctx.fillStyle = "#0c0e12";
-  ctx.fillRect(0, 0, W, H);
-
-  // World range at stumps: X in [-0.65m .. +0.65m], Z in [0.0m .. 1.35m]
-  const gndY = H - 24;
-  const topY = 18;
-  const spanZ = 1.35;
-  const spanX = 0.65;
-  const toX = (xm) => W / 2 + (xm / spanX) * (W * 0.44);
-  const toY = (zm) => gndY - (Math.max(0, Math.min(spanZ, zm)) / spanZ) * (gndY - topY);
-
-  // Crease ground line
-  ctx.strokeStyle = "rgba(255,255,255,0.22)";
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(18, gndY);
-  ctx.lineTo(W - 18, gndY);
-  ctx.stroke();
-
-  // 3 ICC stumps (0.2286m total width -> +/- 0.1143m, 0.7112m high) + bails
-  const sx = [-0.1143, 0.0, 0.1143];
-  const stumpTopY = toY(0.7112);
-  ctx.strokeStyle = "#f59e0b";
-  ctx.lineWidth = 4;
-  sx.forEach((xm) => {
-    const px = toX(xm);
-    ctx.beginPath();
-    ctx.moveTo(px, gndY);
-    ctx.lineTo(px, stumpTopY);
-    ctx.stroke();
-  });
-  ctx.strokeStyle = "#fde68a";
-  ctx.lineWidth = 2.5;
-  ctx.beginPath();
-  ctx.moveTo(toX(-0.1143) - 2, stumpTopY);
-  ctx.lineTo(toX(0.1143) + 2, stumpTopY);
-  ctx.stroke();
-
-  const arr = telemetry?.stumps_arrival;
-  if (!arr || telemetry?.honest_gated) {
-    if (el.beehiveVerdictBadge) el.beehiveVerdictBadge.textContent = telemetry?.honest_gated ? "Not measured" : "--";
-    return;
-  }
-
-  const bx = toX(arr.x_m ?? 0);
-  const by = toY(arr.z_m ?? 0.4);
-  const hit = Boolean(arr.hitting_stumps);
-  ctx.fillStyle = hit ? "rgba(239,68,68,0.28)" : "rgba(56,189,248,0.25)";
-  ctx.beginPath(); ctx.arc(bx, by, 13, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = hit ? "#ef4444" : "#38bdf8";
-  ctx.beginPath(); ctx.arc(bx, by, 6, 0, Math.PI * 2); ctx.fill();
-  ctx.fillStyle = "#f9fafb";
-  ctx.beginPath(); ctx.arc(bx, by, 2.2, 0, Math.PI * 2); ctx.fill();
-
-  if (el.beehiveVerdictBadge) {
-    const estSuffix = arr.estimated ? " (Est.)" : "";
-    el.beehiveVerdictBadge.textContent = `${arr.verdict || "Tracked"}${estSuffix}`;
-    el.beehiveVerdictBadge.style.color = hit ? "#fca5a5" : "#93c5fd";
-  }
+  const impF = t.bat_contact?.impact_frame ?? t.end_frame;
+  addTag(impF, t.bat_contact?.hit_bat ? "Bat Hit" : "Impact");
 }
 
 function renderPosePills(container, items) {
@@ -774,172 +589,71 @@ el.mainVideo.addEventListener("play", () => (el.playPauseBtn.textContent = "Paus
 el.mainVideo.addEventListener("pause", () => (el.playPauseBtn.textContent = "Play"));
 el.loopToggle.addEventListener("change", () => (el.mainVideo.loop = el.loopToggle.checked));
 
-// 4-Point Pitch Calibration Overlay (Normalized to active rendered video area)
-function getVideoDrawRect(canvasEl, videoEl) {
-  const cw = canvasEl.width;
-  const ch = canvasEl.height;
-  const vw = videoEl.videoWidth || cw;
-  const vh = videoEl.videoHeight || ch;
-  if (!vw || !vh) return { x: 0, y: 0, w: cw, h: ch };
-  const scale = Math.min(cw / vw, ch / vh);
-  const w = vw * scale;
-  const h = vh * scale;
-  return { x: (cw - w) / 2, y: (ch - h) / 2, w, h };
-}
-
-function drawCalibrationOverlay() {
-  const canvas = el.calibOverlay;
-  if (!canvas || (!calibMode && calibPoints.length === 0)) return;
-  const rect = canvas.getBoundingClientRect();
-  if (rect.width > 0 && rect.height > 0) {
-    canvas.width = Math.round(rect.width);
-    canvas.height = Math.round(rect.height);
-  }
-  const ctx = canvas.getContext("2d");
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  if (!calibMode && calibPoints.length === 0) return;
-
-  const box = getVideoDrawRect(canvas, el.mainVideo);
-  const pxPts = calibPoints.map(([nx, ny]) => [box.x + nx * box.w, box.y + ny * box.h]);
-
-  if (calibKind === "stumps") {
-    const drawStumpBox = (p0, p1, color) => {
-      const x0 = Math.min(p0[0], p1[0]), x1 = Math.max(p0[0], p1[0]);
-      const y0 = Math.min(p0[1], p1[1]), y1 = Math.max(p0[1], p1[1]);
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 2;
-      ctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
-      // Draw 3 virtual stumps inside box
-      [0.12, 0.50, 0.88].forEach((f) => {
-        const sx = x0 + f * (x1 - x0);
-        ctx.beginPath(); ctx.moveTo(sx, y0); ctx.lineTo(sx, y1); ctx.stroke();
-      });
-    };
-    if (pxPts.length >= 2) drawStumpBox(pxPts[0], pxPts[1], "#10b981");
-    if (pxPts.length === 4) drawStumpBox(pxPts[2], pxPts[3], "#38bdf8");
-    pxPts.forEach(([px, py], i) => {
-      ctx.fillStyle = i < 2 ? "#10b981" : "#38bdf8";
-      ctx.beginPath(); ctx.arc(px, py, 5, 0, Math.PI * 2); ctx.fill();
-    });
+// 2-Tap Manual Speed Timing (Mark Release / Mark Arrival)
+async function applyManualSpeedTiming() {
+  if (manualRelFrame == null || manualArrFrame == null || manualArrFrame <= manualRelFrame) {
+    el.timingStatusText.textContent = `Marked Release F${manualRelFrame ?? "-"} -> Arrival F${manualArrFrame ?? "-"} (need Arrival > Release)`;
     return;
   }
-
-  if (pxPts.length >= 2) {
-    ctx.strokeStyle = "#10b981";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(pxPts[0][0], pxPts[0][1]);
-    for (let i = 1; i < pxPts.length; i++) ctx.lineTo(pxPts[i][0], pxPts[i][1]);
-    if (pxPts.length === 4) ctx.closePath();
-    ctx.stroke();
-  }
-  pxPts.forEach(([px, py], i) => {
-    ctx.fillStyle = "#10b981";
-    ctx.beginPath();
-    ctx.arc(px, py, 6, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = "#f9fafb";
-    ctx.font = "600 11px Inter, sans-serif";
-    ctx.fillText(`${i + 1}: ${CALIB_LABELS[i]}`, px + 8, py - 6);
+  const pitchLengthM = Math.max(10, Math.min(24, parseFloat(el.pitchLengthInput?.value) || 20.12));
+  const res = await fetch("/api/shots/recompute-speed", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      release_frame: manualRelFrame,
+      arrival_frame: manualArrFrame,
+      fps: activeFps,
+      pitch_length_m: pitchLengthM,
+    }),
   });
+  const data = await res.json();
+  if (!res.ok || !data.success) return;
+
+  el.timingStatusText.textContent = `Manual 2-Tap: Release F${manualRelFrame} -> Arrival F${manualArrFrame} (${pitchLengthM}m)`;
+  if (data.speed_kmh != null) {
+    el.metricSpeedCategory.textContent = data.speed_category;
+    el.metricSpeed.innerHTML = `${data.speed_kmh} <span class="unit">km/h</span>`;
+    el.metricSpeedMph.textContent = `${data.speed_mph} mph · Manual 2-Tap`;
+    el.metricSpeedBar.style.width = `${Math.min(100, Math.max(10, ((data.speed_kmh - 60) / 95) * 100))}%`;
+    el.metricFlightTime.textContent = `Flight: ${data.flight_time_ms} ms`;
+    el.metricReleaseTime.textContent = `Release: ${(manualRelFrame / activeFps).toFixed(2)}s (F${manualRelFrame})`;
+  }
 }
 
-function updateCalibStatus() {
-  if (calibKind === "stumps") {
-    if (calibMode) {
-      const lbl = STUMP_CALIB_LABELS[calibPoints.length] || "Done";
-      el.calibStatusText.textContent = calibPoints.length < 4
-        ? `Click ${lbl} (${calibPoints.length}/4 — click Done after 2 pts for Far Stumps only)`
-        : "Virtual Stumps aligned (Far + Near). Ready to Track.";
-    } else if (calibPoints.length >= 2) {
-      const tag = calibPoints.length === 4 ? "Far + Near Virtual Stumps" : "Far Virtual Stumps";
-      el.calibStatusText.textContent = `FullTrack 3D Active (${tag} aligned).`;
-    } else {
-      el.calibStatusText.textContent = "Uncalibrated (2D mode). Align Far/Near Stumps or 4 crease corners for 3D gravity physics.";
-    }
-  } else {
-    if (calibMode) {
-      const nextLbl = CALIB_LABELS[calibPoints.length] || "Done";
-      el.calibStatusText.textContent = calibPoints.length < 4
-        ? `Click ${nextLbl} crease corner on video (${calibPoints.length}/4)`
-        : "4/4 corners placed — click Track Selected / Re-Track or Done.";
-    } else if (calibPoints.length === 4) {
-      el.calibStatusText.textContent = "3D Pitch Calibrated (4/4 pts ready for next Track).";
-    } else {
-      el.calibStatusText.textContent = "Uncalibrated (2D mode). Align Far/Near Stumps or 4 crease corners for 3D gravity physics.";
-    }
-  }
-  el.clearCalibBtn.classList.toggle("hidden", calibPoints.length === 0);
-  el.calibOverlay.classList.toggle("hidden", !calibMode);
-  if (el.alignStumpsBtn) {
-    el.alignStumpsBtn.classList.toggle("active", calibMode && calibKind === "stumps");
-    el.alignStumpsBtn.textContent = (calibMode && calibKind === "stumps") ? "Done Stumps" : "Align Stumps";
-  }
-  el.calibratePitchBtn.classList.toggle("active", calibMode && calibKind === "pitch4");
-  el.calibratePitchBtn.textContent = (calibMode && calibKind === "pitch4") ? "Done 4-pt" : "Pitch 4-pt";
-  drawCalibrationOverlay();
-}
-
-if (el.alignStumpsBtn) {
-  el.alignStumpsBtn.addEventListener("click", () => {
-    if (!el.mainVideo.src) {
-      showErrorBanner("Load or select a delivery first so you can align the Virtual Stumps.");
-      return;
-    }
-    el.mainVideo.pause();
-    if (!calibMode || calibKind !== "stumps") {
-      if (calibKind !== "stumps") calibPoints = [];
-      calibKind = "stumps";
-      calibMode = true;
-    } else {
-      calibMode = false;
-    }
-    updateCalibStatus();
-  });
-}
-
-el.calibratePitchBtn.addEventListener("click", () => {
-  if (!el.mainVideo.src) {
-    showErrorBanner("Load or select a delivery first so you can click the 4 crease corners on the video.");
-    return;
-  }
+el.markReleaseBtn.addEventListener("click", () => {
+  if (!activeTrackedShot) return;
   el.mainVideo.pause();
-  if (!calibMode || calibKind !== "pitch4") {
-    if (calibKind !== "pitch4") calibPoints = [];
-    calibKind = "pitch4";
-    calibMode = true;
+  manualRelFrame = Math.round((el.mainVideo.currentTime || 0) * activeFps);
+  applyManualSpeedTiming();
+});
+
+el.markArrivalBtn.addEventListener("click", () => {
+  if (!activeTrackedShot) return;
+  el.mainVideo.pause();
+  manualArrFrame = Math.round((el.mainVideo.currentTime || 0) * activeFps);
+  applyManualSpeedTiming();
+});
+
+el.resetTimingBtn.addEventListener("click", () => {
+  if (!activeTrackedShot) return;
+  const t = activeTrackedShot.telemetry || {};
+  const bc = t.bat_contact || {};
+  manualRelFrame = t.release_frame ?? null;
+  manualArrFrame = bc.impact_frame ?? t.end_frame ?? null;
+  el.timingStatusText.textContent = `Auto timing: Release F${manualRelFrame ?? "-"} -> Impact F${manualArrFrame ?? "-"}`;
+  const isGated = Boolean(t.honest_gated || t.speed_kmh == null);
+  el.metricSpeedCategory.textContent = t.speed_category || "--";
+  if (isGated) {
+    el.metricSpeed.innerHTML = `<span class="unit">Not measured</span>`;
+    el.metricSpeedMph.textContent = "Use Mark Release / Arrival below";
+    el.metricSpeedBar.style.width = "0%";
   } else {
-    calibMode = false;
+    el.metricSpeed.innerHTML = `${t.speed_kmh} <span class="unit">km/h</span>`;
+    el.metricSpeedMph.textContent = `${t.speed_mph} mph · Silent Timing`;
+    el.metricSpeedBar.style.width = `${Math.min(100, Math.max(10, ((t.speed_kmh - 60) / 95) * 100))}%`;
   }
-  updateCalibStatus();
-});
-
-el.clearCalibBtn.addEventListener("click", () => {
-  calibPoints = [];
-  calibMode = false;
-  updateCalibStatus();
-});
-
-el.calibOverlay.addEventListener("click", (e) => {
-  if (!calibMode) return;
-  const rect = el.calibOverlay.getBoundingClientRect();
-  el.calibOverlay.width = Math.round(rect.width);
-  el.calibOverlay.height = Math.round(rect.height);
-  const box = getVideoDrawRect(el.calibOverlay, el.mainVideo);
-  const cx = e.clientX - rect.left;
-  const cy = e.clientY - rect.top;
-  const nx = Math.max(0.0, Math.min(1.0, (cx - box.x) / Math.max(1, box.w)));
-  const ny = Math.max(0.0, Math.min(1.0, (cy - box.y) / Math.max(1, box.h)));
-  if (calibPoints.length >= 4) calibPoints = [];
-  calibPoints.push([Number(nx.toFixed(4)), Number(ny.toFixed(4))]);
-  if (calibPoints.length === 4) {
-    calibMode = false;
-  }
-  updateCalibStatus();
-});
-
-window.addEventListener("resize", () => {
-  if (calibMode) drawCalibrationOverlay();
+  el.metricReleaseTime.textContent = t.release_frame != null ? `Release: ${(t.release_frame / activeFps).toFixed(2)}s (F${t.release_frame})` : "Release: --";
+  el.metricFlightTime.textContent = `Flight: ${t.flight_time_ms ?? "--"} ms`;
 });
 
 function stepFrame(delta) {

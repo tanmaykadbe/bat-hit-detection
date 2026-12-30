@@ -364,6 +364,17 @@ async def retrim_shot(request: Request) -> JSONResponse:
     })
 
 
+@app.post("/api/shots/recompute-speed")
+async def recompute_speed(request: Request) -> JSONResponse:
+    payload = await request.json()
+    rel_f = int(payload.get("release_frame") or 0)
+    arr_f = int(payload.get("arrival_frame") or 0)
+    fps = float(payload.get("fps") or 30.0)
+    pitch_len = float(payload.get("pitch_length_m") or 20.12)
+    res = engine.compute_manual_speed(rel_f, arr_f, fps, pitch_len)
+    return JSONResponse({"success": True, **res})
+
+
 @app.get("/api/history")
 def get_history() -> JSONResponse:
     history = load_history()

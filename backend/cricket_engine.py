@@ -13,7 +13,7 @@ import cv2
 import imageio_ffmpeg
 import numpy as np
 
-from .audio_contact import detect_bat_contact_audio
+from .bat_impact import detect_bat_hit_visual
 from .physics_3d import calibrate_pitch_pnp, calibrate_stumps_pnp, fit_3d_gravity_trajectory
 from .pose_biomechanics import analyze_poses_in_frames, detect_release_peaks_by_pose, draw_poses_on_frame
 from .vision_classifier import classify_delivery_scene, classify_video_sport
@@ -1355,6 +1355,21 @@ class LocalCricketEngine:
             return f"{arm_prefix} Sharp Bouncer"
         return f"{arm_prefix} {speed_category} ({pitch_zone} • {line_str})"
 
+    @staticmethod
+    def compute_manual_speed(
+        release_frame: int, arrival_frame: int, fps: float, pitch_length_m: float = 20.12
+    ) -> dict[str, Any]:
+        """Compute clean release-to-arrival timing speed across adjustable pitch length."""
+        L = float(np.clip(pitch_length_m or 20.12, 8.0, 25.0))
+        eff_dist_m = max(6.5, L - 1.50)  # bowler releases ~1.5m forward of bowling crease
+        dt = max(1, int(arrival_frame) - int(release_frame)) / max(1.0, float(fps))
+        if dt < 0.08 or int(arrival_frame) <= int(release_frame):
+            return {"speed_kmh": None, "speed_mph": None, "speed_category": "Not measured", "flight_time_ms": 0}
+        spd = round(float(np.clip((eff_dist_m / dt) * 3.6, 50.0, 160.0)), 1)
+        mph = round(spd * 0.621371, 1)
+        cat = "Express Pace" if spd >= 140.0 else ("Fast-Medium" if spd >= 125.0 else ("Medium Pace" if spd >= 105.0 else "Slow / Spin"))
+        return {"speed_kmh": spd, "speed_mph": mph, "speed_category": cat, "flight_time_ms": int(round(dt * 1000))}
+
     def _compute_shot_telemetry(
         self,
         full_trajectory: list[tuple[float, float] | None],
@@ -1374,6 +1389,7 @@ class LocalCricketEngine:
         pitch_length_m: float = 20.12,
         physics_3d: dict[str, Any] | None = None,
         audio_contact: dict[str, Any] | None = None,
+        bat_contact: dict[str, Any] | None = None,
         obs_count: int = 0,
     ) -> dict[str, Any]:
         pitch_length_m = round(float(np.clip(pitch_length_m or 20.12, 8.0, 25.0)), 2)
@@ -1526,15 +1542,10 @@ class LocalCricketEngine:
             else self._derive_delivery_heading(pitch_zone, line_str, speed_category, deviation_deg, diff_turn, bowler_arm)
         )
 
-        # Impact / Audio Confirmation
-        if honest_gated:
-            impact_label = "UNCERTAIN"
-        elif audio_contact and audio_contact.get("contact_detected"):
-            impact_label = "BAT HIT (AUDIO)"
-        elif audio_contact and audio_contact.get("has_audio"):
-            impact_label = "IMPACT (NO BAT AUDIO)"
-        else:
-            impact_label = "IMPACT"
+        # Bat Contact Confirmation (pure visual)
+        bc = bat_contact or {"verdict": "UNCERTAIN", "hit_bat": None, "confidence_pct": 0, "signals": []}
+        impact_label = str(bc.get("verdict") or "UNCERTAIN")
+        measurement_method = "Silent Timing (SportsSphere v4)" if not honest_gated else "Not measured"
 
         radar_x = round(float(np.clip(0.5 + (line_offset_norm * 0.25), 0.08, 0.92)), 2)
         radar_y = round(float(np.clip(norm_depth, 0.08, 0.92)), 2)
@@ -1623,9 +1634,10 @@ class LocalCricketEngine:
             "line": line_str,
             "deviation_degrees": deviation_deg,
             "bowler_arm": arm_label,
-            "delivery_type": delivery_type,
+            "delivery_type": f"{arm_label} · {speed_category}",
             "batter_action": batter_action,
             "impact_label": impact_label,
+            "bat_contact": bc,
             "measurement_method": measurement_method,
             "honest_gated": honest_gated,
             "audio_contact": audio_contact or {"has_audio": False, "contact_detected": False, "reason": "not_run"},
@@ -1705,43 +1717,23 @@ class LocalCricketEngine:
             else:
                 batsman_pose_note += "."
 
-        bowler_what = f"{arm} {zone} delivery ({dist_txt}) on {line} at {speed_txt} with {move_txt}.{bowler_pose_note}"
-        if zone == "Yorker":
-            bowler_better = "Target the base of off/middle stump with late dip; avoid drifting onto the pads."
-            bowler_tips = [
-                "Release slightly later at the top of the delivery arc to keep the yorker flat.",
-                "Maintain a braced front leg at release for consistent speed.",
-            ]
-        elif zone == "Full":
-            bowler_better = "Pull length back 1m into the 4.5–6m Good Length corridor unless swinging late."
-            bowler_tips = [
-                "Keep the seam upright at release to encourage late swing.",
-                "Attack the 4th-stump channel outside off to induce a false drive.",
-            ]
-        elif zone == "Good Length":
-            bowler_better = (
-                "Shift line 10–15 cm wider toward off-stump to challenge both bat edges."
-                if line in ("Middle Stump", "Leg Stump", "Down Leg Side")
-                else "Hold this 4.5–6.5m length and vary seam presentation slightly."
-            )
-            bowler_tips = [
-                "Hit the top of off-stump consistently to force batter indecision.",
-                "Snap the wrist firmly through release to maximize bounce and deviation.",
-            ]
-        elif "Short" in zone or zone == "Bouncer":
-            bowler_better = "Direct short deliveries toward the body/helmet line rather than offering width outside off."
-            bowler_tips = [
-                "Brace the front knee at landing to transfer vertical force into steep bounce.",
-                "Pair a short ball with a fuller nip-backer on the very next delivery.",
-            ]
-        else:
-            bowler_better = "Release slightly earlier at the peak of the arm arc so the ball pitches in the yorker zone."
-            bowler_tips = [
-                "Relax the grip slightly at release to prevent full tosses.",
-                "Drive the non-bowling arm down toward the hip during delivery.",
-            ]
+        bc = telemetry.get("bat_contact") or {}
+        bc_verdict = str(bc.get("verdict") or "UNCERTAIN")
+        bc_pct = bc.get("confidence_pct", 0)
+        bc_phrase = (
+            f"Ball hit the bat ({bc_pct}% visual confidence)"
+            if bc_verdict == "HIT BAT"
+            else (f"Ball missed / left the bat ({bc_pct}% confidence)" if bc_verdict == "NO BAT HIT" else "Bat contact uncertain (occluded or fast blur)")
+        )
 
-        batsman_what = f"Played '{bat_action}' against a {speed_txt} {zone} ball ({dist_txt}) on {line}.{batsman_pose_note}"
+        bowler_what = f"{arm} delivery clocked around {speed_txt}.{bowler_pose_note}"
+        bowler_better = "Maintain an upright seam through release and brace the front knee to maximize pace consistency."
+        bowler_tips = [
+            "Brace the front leg cleanly at landing to transfer run-up momentum into ball speed.",
+            "Keep head upright over the base at release for repeatable release height.",
+        ]
+
+        batsman_what = f"Played '{bat_action}' against a {speed_txt} delivery — {bc_phrase}.{batsman_pose_note}"
         act_l = bat_action.lower()
         if any(k in act_l for k in ("drive", "cover", "straight")):
             batsman_better = "Wait for the ball to arrive under the eyes and drive with full front-foot weight transfer."
@@ -1752,30 +1744,23 @@ class LocalCricketEngine:
         elif any(k in act_l for k in ("pull", "hook", "cut")):
             batsman_better = "Get back and across early and roll the wrists over the ball to keep the shot along the ground."
             batsman_tips = [
-                "Pick the short length straight out of the bowler's hand.",
+                "Pick the length straight out of the bowler's hand.",
                 "Pivot cleanly on the back leg while keeping eyes level.",
             ]
         else:
             batsman_better = "Commit decisively forward or back early and keep bat and front pad close together."
             batsman_tips = [
-                "Play with soft hands under the eyes to control seam deviation.",
-                "Watch the seam angle at release to anticipate inward or outward movement.",
+                "Play with soft hands under the eyes to control late movement.",
+                "Watch the ball out of the bowler's hand right onto the bat blade.",
             ]
-
-        pitch_summary = (
-            f"{pitch_a.get('surface_type', 'Cricket Pitch')} · {pitch_a.get('bounce_behavior', 'True Bounce')} · "
-            f"{pitch_a.get('seam_turn_rating', 'Flat Carry')}. {pitch_a.get('recommended_length', '')}"
-        )
 
         return {
             "summary": {
                 "what_was_the_shot": (
-                    f"{arm} delivered a {deliv_type} at {speed_txt} pitching {zone} ({dist_txt}) on {line}; "
-                    f"batter played {bat_action}."
+                    f"{arm} delivered at {speed_txt}; batter played {bat_action} ({bc_verdict}, {bc_pct}% visual confidence)."
                 ),
                 "ball_speed": f"{speed_txt} • {speed_cat}",
-                "pitch_landing": f"{zone} ({dist_txt}) • {line}",
-                "pitch_summary": pitch_summary,
+                "bat_contact": bc_phrase,
             },
             "bowler": {
                 "what_was_bowled": bowler_what,
@@ -1874,83 +1859,34 @@ class LocalCricketEngine:
         status = telemetry.get("quality_status", "tracked")
 
         try:
+            bc_info = telemetry.get("bat_contact") or {}
+            bc_verdict = str(bc_info.get("verdict") or "UNCERTAIN")
+            bc_imp_f = bc_info.get("impact_frame")
+            bc_box = bc_info.get("bat_box_orig")
+            bc_pct = bc_info.get("confidence_pct", 0)
+
             for idx, base_frame in enumerate(frames):
                 frame = base_frame[:out_h, :out_w].copy()
 
                 if show_pose and idx in poses_by_frame:
                     draw_poses_on_frame(frame, poses_by_frame[idx])
 
-                # FullTrack Virtual Stumps Wireframe overlay (when PnP calibrated)
-                v_stumps = (telemetry.get("physics_3d") or {}).get("virtual_stumps_px")
-                if v_stumps:
-                    for key_s, col_s in (("far", (0, 235, 190)), ("near", (80, 200, 255))):
-                        s_info = v_stumps.get(key_s) or {}
-                        for p0, p1 in s_info.get("stumps", []):
-                            cv2.line(frame, (int(round(p0[0])), int(round(p0[1]))), (int(round(p1[0])), int(round(p1[1]))), col_s, 2, cv2.LINE_AA)
-                        bail = s_info.get("bail")
-                        if bail and len(bail) == 2:
-                            cv2.line(frame, (int(round(bail[0][0])), int(round(bail[0][1]))), (int(round(bail[1][0])), int(round(bail[1][1]))), (255, 255, 255), 2, cv2.LINE_AA)
+                # Subtle Bat-Contact badge near impact frame (top-right pill or clean batsman bat highlight)
+                if bc_imp_f is not None and abs(idx - int(bc_imp_f)) <= 5:
+                    bcol = (0, 235, 130) if bc_verdict == "HIT BAT" else ((0, 175, 255) if bc_verdict == "NO BAT HIT" else (160, 170, 185))
+                    lbl = f"{bc_verdict} ({bc_pct}%)"
+                    if bc_box:
+                        bx0, by0, bx1, by1 = [int(round(v)) for v in bc_box]
+                        bx0, by0 = max(4, bx0 - 5), max(4, by0 - 5)
+                        bx1, by1 = min(out_w - 4, bx1 + 5), min(out_h - 4, by1 + 5)
+                        cv2.rectangle(frame, (bx0, by0), (bx1, by1), bcol, 2, cv2.LINE_AA)
+                        cv2.putText(frame, lbl, (min(out_w - 140, bx0), max(18, by0 - 8)), cv2.FONT_HERSHEY_DUPLEX, 0.40, bcol, 1, cv2.LINE_AA)
+                    else:
+                        cv2.rectangle(frame, (out_w - 170, 14), (out_w - 14, 44), (15, 18, 26), -1)
+                        cv2.rectangle(frame, (out_w - 170, 14), (out_w - 14, 44), bcol, 1)
+                        cv2.putText(frame, lbl, (out_w - 160, 34), cv2.FONT_HERSHEY_DUPLEX, 0.42, bcol, 1, cv2.LINE_AA)
 
                 self._render_hud_overlay(frame, telemetry)
-                self._render_pitch_radar(frame, telemetry, bnc_idx is not None and idx >= bnc_idx)
-
-                if idx >= rel_idx and status != "tracking_failed":
-                    draw_up_to = min(idx, end_idx)
-                    pts_draw = []
-                    for p_idx in range(rel_idx, draw_up_to + 1):
-                        pt = trajectory[p_idx]
-                        if pt is not None:
-                            pts_draw.append((int(round(pt[0])), int(round(pt[1])), p_idx, trajectory_sources.get(p_idx, "interpolated")))
-
-                    uncertain_path = bool(telemetry.get("honest_gated") or telemetry.get("is_estimated") or status in ("estimated", "low_confidence"))
-                    for i in range(len(pts_draw) - 1):
-                        if uncertain_path and (i % 2 == 1):
-                            continue
-                        p1 = (pts_draw[i][0], pts_draw[i][1])
-                        p2 = (pts_draw[i + 1][0], pts_draw[i + 1][1])
-                        pf = pts_draw[i][2]
-                        if bnc_idx is None or pf < bnc_idx:
-                            glow_col, core_col = (255, 230, 0), (255, 255, 220)
-                        else:
-                            glow_col, core_col = (180, 0, 255), (235, 190, 255)
-                        cv2.line(frame, p1, p2, glow_col, 4 if uncertain_path else 6, cv2.LINE_AA)
-                        cv2.line(frame, p1, p2, core_col, 2, cv2.LINE_AA)
-
-                    for px_i, py_i, pf, p_src in pts_draw:
-                        if p_src == "observed":
-                            cv2.circle(frame, (px_i, py_i), 2, (255, 255, 180) if (bnc_idx is None or pf < bnc_idx) else (240, 180, 255), -1, cv2.LINE_AA)
-
-                    if trajectory[rel_idx] is not None:
-                        rx, ry = int(round(trajectory[rel_idx][0])), int(round(trajectory[rel_idx][1]))
-                        cv2.circle(frame, (rx, ry), 8, (0, 240, 255), 2, cv2.LINE_AA)
-                        cv2.circle(frame, (rx, ry), 4, (0, 240, 255), -1, cv2.LINE_AA)
-                        cv2.putText(frame, "RELEASE", (rx + 12, ry + 4), cv2.FONT_HERSHEY_DUPLEX, 0.42, (0, 240, 255), 1, cv2.LINE_AA)
-
-                    if bnc_idx is not None and idx >= bnc_idx and trajectory[bnc_idx] is not None:
-                        bx, by = int(round(trajectory[bnc_idx][0])), int(round(trajectory[bnc_idx][1]))
-                        cv2.ellipse(frame, (bx, by), (16, 7), 0, 0, 360, (0, 255, 128), 2, cv2.LINE_AA)
-                        cv2.circle(frame, (bx, by), 4, (255, 255, 255), -1, cv2.LINE_AA)
-                        cv2.putText(frame, f"PITCH: {telemetry['pitch_zone'].upper()}", (bx + 18, by + 12), cv2.FONT_HERSHEY_DUPLEX, 0.42, (0, 255, 128), 1, cv2.LINE_AA)
-
-                    if rel_idx <= idx <= end_idx and trajectory[idx] is not None:
-                        cx, cy = int(round(trajectory[idx][0])), int(round(trajectory[idx][1]))
-                        cv2.circle(frame, (cx, cy), 11, (255, 255, 255), 2, cv2.LINE_AA)
-                        cv2.circle(frame, (cx, cy), 5, (0, 220, 255), -1, cv2.LINE_AA)
-
-                    if idx >= end_idx and trajectory[end_idx] is not None:
-                        ix, iy = int(round(trajectory[end_idx][0])), int(round(trajectory[end_idx][1]))
-                        cv2.circle(frame, (ix, iy), 8, (0, 0, 255), 2, cv2.LINE_AA)
-                        cv2.circle(frame, (ix, iy), 4, (255, 255, 255), -1, cv2.LINE_AA)
-                        imp_txt = telemetry.get("impact_label", "IMPACT")
-                        cv2.putText(frame, imp_txt, (ix + 14, iy - 6), cv2.FONT_HERSHEY_DUPLEX, 0.40, (0, 0, 255), 1, cv2.LINE_AA)
-                        # FullTrack DRS Predicted Path forward to stumps
-                        proj_pts = (telemetry.get("physics_3d") or {}).get("projected_to_stumps_px") or []
-                        st_arr = telemetry.get("stumps_arrival") or {}
-                        drs_col = (0, 255, 130) if st_arr.get("hitting_stumps") else (80, 140, 255)
-                        for j in range(0, len(proj_pts) - 1, 2):
-                            dp0 = (int(round(proj_pts[j][0])), int(round(proj_pts[j][1])))
-                            dp1 = (int(round(proj_pts[j + 1][0])), int(round(proj_pts[j + 1][1])))
-                            cv2.line(frame, dp0, dp1, drs_col, 2, cv2.LINE_AA)
 
                 if proc.stdin is not None:
                     proc.stdin.write(frame.tobytes())
@@ -1974,18 +1910,11 @@ class LocalCricketEngine:
         cv2.addWeighted(ov, 0.78, frame, 0.22, 0, frame)
         cv2.rectangle(frame, (x1, y1), (x2, y2), (45, 55, 78), 1)
 
-        status = telemetry.get("quality_status", "tracked")
-        is_3d = str(telemetry.get("measurement_method", "")).startswith("3D")
-        mode_tag = "3D PNP + POSE" if is_3d else "2D + POSE"
-        title_map = {
-            "tracked": (f"LOCAL AI {mode_tag} [TRACKED]", (0, 240, 255)),
-            "estimated": (f"LOCAL AI {mode_tag} [ESTIMATED]", (0, 185, 255)),
-            "low_confidence": (f"LOCAL AI {mode_tag} [LOW CONF]", (0, 155, 255)),
-            "needs_review": (f"LOCAL AI {mode_tag} [REVIEW]", (0, 130, 255)),
-            "tracking_failed": ("LOCAL AI [POSE ONLY]", (80, 160, 255)),
-        }
-        hdr, col = title_map.get(status, ("LOCAL AI", (0, 240, 255)))
-        cv2.putText(frame, hdr, (x1 + 10, y1 + 20), cv2.FONT_HERSHEY_DUPLEX, 0.36, col, 1, cv2.LINE_AA)
+        bc = telemetry.get("bat_contact") or {}
+        bc_verdict = str(bc.get("verdict") or "UNCERTAIN")
+        bc_pct = bc.get("confidence_pct", 0)
+        hdr = "CRICKET STUDIO • POSE & BAT CONTACT"
+        cv2.putText(frame, hdr, (x1 + 10, y1 + 20), cv2.FONT_HERSHEY_DUPLEX, 0.35, (0, 240, 255), 1, cv2.LINE_AA)
 
         spd = telemetry.get("speed_kmh")
         if telemetry.get("honest_gated") or spd is None:
@@ -1993,10 +1922,9 @@ class LocalCricketEngine:
         else:
             spd_str = f"{spd} km/h ({telemetry.get('speed_mph')} mph)"
         cv2.putText(frame, spd_str, (x1 + 10, y1 + 44), cv2.FONT_HERSHEY_DUPLEX, 0.48, (255, 255, 220), 1, cv2.LINE_AA)
-        cv2.putText(frame, f"{telemetry.get('bowler_arm')} | {telemetry.get('pitch_zone')}", (x1 + 10, y1 + 66), cv2.FONT_HERSHEY_DUPLEX, 0.37, (180, 200, 220), 1, cv2.LINE_AA)
-        audio_info = telemetry.get("audio_contact") or {}
-        audio_tag = " | BAT HIT" if audio_info.get("contact_detected") else ""
-        cv2.putText(frame, f"{telemetry.get('line')} | DEV: {telemetry.get('deviation_degrees', 0.0)} deg{audio_tag}", (x1 + 10, y1 + 88), cv2.FONT_HERSHEY_DUPLEX, 0.35, (0, 255, 180), 1, cv2.LINE_AA)
+        cv2.putText(frame, f"{telemetry.get('bowler_arm')} | {telemetry.get('batter_action')}", (x1 + 10, y1 + 66), cv2.FONT_HERSHEY_DUPLEX, 0.37, (180, 200, 220), 1, cv2.LINE_AA)
+        b_col = (0, 255, 150) if bc_verdict == "HIT BAT" else ((0, 185, 255) if bc_verdict == "NO BAT HIT" else (160, 175, 195))
+        cv2.putText(frame, f"Bat Contact: {bc_verdict} ({bc_pct}%)", (x1 + 10, y1 + 88), cv2.FONT_HERSHEY_DUPLEX, 0.37, b_col, 1, cv2.LINE_AA)
 
     @staticmethod
     def _render_pitch_radar(frame: np.ndarray, telemetry: dict[str, Any], bounce_happened: bool) -> None:
@@ -2130,7 +2058,7 @@ class LocalCricketEngine:
                 alt_t, alt_r, alt_b, alt_e, alt_d, _ = self._extract_ball_trajectory_cv(
                     frames=work_frames, fps=fps, rel_release_sec=cand_r, rel_end_sec=cand_r + 0.9, has_bounce=has_bounce_flag,
                     pose_release_frame=pose_rel_frame, pose_release_wrist=pose_rel_wrist, poses_by_frame=poses_work,
-                    person_boxes_by_frame=person_boxes, pitch_roi_norm=pitch_roi_norm,
+                    person_boxes_by_frame=person_boxes, pitch_roi_norm=pitch_roi_norm, enable_yolo_ball=False,
                 )
                 if alt_r is not None and alt_e is not None and len(alt_d) > len(cv_detections):
                     cv_traj, f_rel_cv, f_bnc_cv, f_end_cv, cv_detections = alt_t, alt_r, alt_b, alt_e, alt_d
@@ -2175,45 +2103,32 @@ class LocalCricketEngine:
         else:
             quality_status, quality_score, is_est = "estimated", round(min(0.80, 0.40 + 0.40 * obs_ratio), 2), True
 
-        # 4. OpenCLIP Scene Classification + Audio Contact + Optional 3D PnP Physics
-        scene_cls = classify_delivery_scene(frames, rel_idx, bnc_idx, end_idx)
-        audio_contact = detect_bat_contact_audio(
-            video_path=shot_video_path,
-            ffmpeg_exe=self.ffmpeg_exe,
-            fps=fps,
-            search_start_sec=max(0.10, (rel_idx + 2) / fps),
-            search_end_sec=min(n_frames / fps, (end_idx + 4) / fps),
-        )
-
-        # Shift trajectory coordinates back to full frame if cropped (also aligns with normalized 4-pt UI calibration)
+        # Shift trajectory coordinates back to full frame if cropped
         full_traj_orig = (
             [(round(pt[0] + ax0, 1), round(pt[1] + ay0, 1)) if pt is not None else None for pt in full_traj]
             if has_crop else full_traj
         )
+        silent_obs_pts = [
+            (idx_s, float(full_traj_orig[idx_s][0]), float(full_traj_orig[idx_s][1]))
+            for idx_s in range(rel_idx, min(len(full_traj_orig), end_idx + 1))
+            if full_traj_orig[idx_s] is not None and traj_stats["trajectory_sources"].get(idx_s) == "observed"
+        ]
 
-        has_stump_cal = bool(stump_calibration and stump_calibration.get("far_stumps"))
-        has_pitch_cal = bool(pitch_calibration and len(pitch_calibration) == 4)
-        physics_3d: dict[str, Any] = {"valid": False, "calib_attempted": has_stump_cal or has_pitch_cal}
-        if has_stump_cal or has_pitch_cal:
-            calib = (
-                calibrate_stumps_pnp(stump_calibration, orig_w, orig_h, pitch_length_m=pitch_length_m)
-                if has_stump_cal
-                else calibrate_pitch_pnp(pitch_calibration, orig_w, orig_h, pitch_length_m=pitch_length_m)
-            )
-            physics_3d["calib_valid"] = bool(calib.get("valid"))
-            physics_3d["calib_err_px"] = calib.get("calib_err_px")
-            physics_3d["calib_mode"] = calib.get("calib_mode")
-            physics_3d["virtual_stumps_px"] = calib.get("virtual_stumps_px")
-            if calib.get("valid"):
-                obs_for_3d = [
-                    (idx, float(full_traj_orig[idx][0]), float(full_traj_orig[idx][1]))
-                    for idx in range(rel_idx, min(len(full_traj_orig), end_idx + 1))
-                    if full_traj_orig[idx] is not None and traj_stats["trajectory_sources"].get(idx) == "observed"
-                ]
-                fit_res = fit_3d_gravity_trajectory(obs_for_3d, fps, rel_idx, bnc_idx, calib)
-                physics_3d.update(fit_res)
+        # 4. OpenCLIP Scene Classification + Pure-Visual Bat Contact Detection (0 audio dependency)
+        scene_cls = classify_delivery_scene(frames, rel_idx, bnc_idx, end_idx)
+        bat_contact = detect_bat_hit_visual(
+            frames=frames,
+            fps=fps,
+            poses_by_frame=pose_data.get("poses_by_frame", {}),
+            release_frame=pose_rel_frame if pose_rel_frame is not None else rel_idx,
+            end_hint_frame=end_idx,
+            batter_action=scene_cls["batter_action"],
+            silent_ball_points=silent_obs_pts,
+        )
 
-        # 5. Calibrated Telemetry + Pitch Analysis + Pose Insights
+        physics_3d: dict[str, Any] = {"valid": False}
+
+        # 5. Telemetry (SportsSphere Silent Speed + Pose + Pure-Visual Bat Contact)
         telemetry = self._compute_shot_telemetry(
             full_trajectory=full_traj,
             fps=fps,
@@ -2231,7 +2146,8 @@ class LocalCricketEngine:
             is_estimated=is_est,
             pitch_length_m=pitch_length_m,
             physics_3d=physics_3d,
-            audio_contact=audio_contact,
+            audio_contact=None,
+            bat_contact=bat_contact,
             obs_count=obs_count,
         )
 

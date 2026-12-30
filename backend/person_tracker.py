@@ -29,8 +29,7 @@ MODELS_DIR = Path(__file__).resolve().parent.parent / "models"
 CUSTOM_CRICKET_WEIGHTS = MODELS_DIR / "cricket_yolo.pt"
 DEFAULT_COCO_WEIGHTS = MODELS_DIR / "yolov8n.pt"
 BALL_YOLO_SPECS: list[tuple[Path, int]] = [
-    (MODELS_DIR / "hf_cricket_ball" / "best.pt", 640),
-    (MODELS_DIR / "yolov8_4k.pt", 832),
+    (MODELS_DIR / "hf_cricket_ball" / "best.pt", 480),
 ]
 
 
@@ -500,36 +499,6 @@ def detect_cricket_ball_and_stumps(
                         best_stump = (float(conf), (x0 * coord_scale, y0 * coord_scale, x1 * coord_scale, y1 * coord_scale))
             if best_stump is not None:
                 stump_boxes[f_idx] = best_stump[1]
-
-    # Zoomed Pitch-Corridor Pass: upscales tiny 3-6px fast balls down the pitch by ~2.5x
-    rx0_n, ry0_n, rx1_n, ry1_n = pitch_roi_norm if pitch_roi_norm else ((0.22, 0.12, 0.78, 0.68) if h0 > w0 else (0.24, 0.14, 0.72, 0.70))
-    px0, py0 = max(0, int(round(rx0_n * w0))), max(0, int(round(ry0_n * h0)))
-    px1, py1 = min(w0, int(round(rx1_n * w0))), min(h0, int(round(ry1_n * h0)))
-    pw, ph = px1 - px0, py1 - py0
-    if pw >= 64 and ph >= 64:
-        crop_sz = 640
-        crops = [cv2.resize(fr[py0:py1, px0:px1], (crop_sz, crop_sz), interpolation=cv2.INTER_CUBIC) for fr in subset]
-        primary_model, _ = models[0]
-        pnames = primary_model.names or {}
-        crop_res = primary_model.predict(crops, imgsz=crop_sz, conf=0.14, iou=0.45, batch=min(16, len(crops)), verbose=False)
-        for rel_i, results in enumerate(crop_res):
-            f_idx = i0 + rel_i
-            boxes = results.boxes
-            if boxes is None or len(boxes) == 0:
-                continue
-            cands_f = raw_ball.setdefault(f_idx, [])
-            for box, conf, cls_id in zip(boxes.xyxy.cpu().numpy(), boxes.conf.cpu().numpy(), boxes.cls.cpu().numpy().astype(int)):
-                if str(pnames.get(int(cls_id), "")).lower() != "ball":
-                    continue
-                bx0, by0, bx1, by1 = float(box[0]), float(box[1]), float(box[2]), float(box[3])
-                if (bx1 - bx0) > 0.22 * crop_sz or (by1 - by0) > 0.22 * crop_sz:
-                    continue
-                orig_cx = px0 + (0.5 * (bx0 + bx1) / float(crop_sz)) * pw
-                orig_cy = py0 + (0.5 * (by0 + by1) / float(crop_sz)) * ph
-                cx = orig_cx * coord_scale
-                cy = orig_cy * coord_scale
-                area = max(4, int(round(((bx1 - bx0) / float(crop_sz)) * pw * ((by1 - by0) / float(crop_sz)) * ph * coord_scale * coord_scale)))
-                _merge_cand(cands_f, cx, cy, area, float(conf) * 145.0)
 
     # Suppress stationary false positives (e.g. shoes, pads, background balls sitting still)
     ball_cands: dict[int, list[tuple[float, float, int, float]]] = {}

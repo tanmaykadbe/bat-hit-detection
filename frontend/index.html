@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Cricket Studio — Ball Tracking, Pose &amp; Pitch Analytics</title>
+  <title>Cricket Studio — Pose Biomechanics, Bat Impact &amp; Speed Analysis</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -19,7 +19,7 @@
         </div>
         <div class="brand-text">
           <h1>Cricket Studio</h1>
-          <p class="subtitle">Ball tracking, pose biomechanics &amp; pitch analysis</p>
+          <p class="subtitle">Pose biomechanics, visual bat-contact detection &amp; delivery speed</p>
         </div>
       </div>
 
@@ -135,10 +135,9 @@
 
           <div class="video-stage">
             <video id="mainVideo" playsinline preload="metadata"></video>
-            <canvas id="calibOverlay" class="calib-overlay hidden"></canvas>
             <div class="video-placeholder" id="videoPlaceholder">
               <p class="placeholder-title">No delivery loaded</p>
-              <p class="placeholder-sub">Upload a video or pick a sample clip to isolate deliveries, inspect release speed and bounce telemetry, and review bowler and batsman biomechanics.</p>
+              <p class="placeholder-sub">Upload a video or pick a sample clip to isolate deliveries, inspect bat-on-ball contact, estimate delivery speed, and review bowler and batsman biomechanics.</p>
             </div>
           </div>
 
@@ -176,12 +175,12 @@
               </div>
             </div>
 
-            <div class="calib-bar">
-              <span class="retrim-label">FullTrack 3D Calibration (Optional)</span>
-              <button type="button" class="ctrl-btn" id="alignStumpsBtn">Align Stumps</button>
-              <button type="button" class="ctrl-btn" id="calibratePitchBtn">Pitch 4-pt</button>
-              <button type="button" class="ctrl-btn hidden" id="clearCalibBtn">Reset</button>
-              <span class="retrim-hint" id="calibStatusText">Uncalibrated (2D mode). Align Far/Near Stumps or 4 crease corners for 3D gravity physics.</span>
+            <div class="calib-bar hidden" id="timingBar">
+              <span class="retrim-label">2-Tap Speed Timing</span>
+              <button type="button" class="ctrl-btn" id="markReleaseBtn">Mark Release</button>
+              <button type="button" class="ctrl-btn" id="markArrivalBtn">Mark Arrival</button>
+              <button type="button" class="ctrl-btn" id="resetTimingBtn">Auto Timing</button>
+              <span class="retrim-hint" id="timingStatusText">Auto timing active. Scrub in slow-mo and tap Release / Arrival to fine-tune speed.</span>
             </div>
 
             <div class="retrim-bar hidden" id="retrimBar">
@@ -200,14 +199,26 @@
           </div>
         </div>
 
-        <!-- Telemetry, Pitch Map & Pose Analysis -->
+        <!-- Telemetry, Bat Contact & Pose Analysis -->
         <div class="panel-card analytics-card">
           <div class="panel-header">
-            <h2>Delivery Telemetry &amp; Pitch Map</h2>
+            <h2>Delivery Telemetry &amp; Bat Contact</h2>
             <span class="subtle-meta" id="deliveryTypeBadge">Awaiting track</span>
           </div>
 
           <div class="telemetry-grid">
+            <div class="metric-tile bat-hit-tile">
+              <div class="metric-head">
+                <span class="metric-label">Bat Contact (Visual)</span>
+                <span class="bat-verdict-pill uncertain" id="metricBatVerdictBadge">--</span>
+              </div>
+              <div class="metric-value sm" id="metricBatContactMain">Awaiting track</div>
+              <div class="bat-tile-foot">
+                <span class="metric-sub" id="metricBatContactConf">Confidence: --</span>
+                <button type="button" class="btn-ghost-sm hidden" id="jumpImpactBtn">Jump to Impact</button>
+              </div>
+            </div>
+
             <div class="metric-tile">
               <div class="metric-head">
                 <span class="metric-label">Ball Speed</span>
@@ -219,48 +230,26 @@
             </div>
 
             <div class="metric-tile">
-              <span class="metric-label">Pitch Zone &amp; Bounce</span>
-              <div class="metric-value sm" id="metricLength">--</div>
-              <span class="metric-sub" id="metricBounceDist">Distance: -- m</span>
+              <span class="metric-label">Bowling Arm</span>
+              <div class="metric-value sm" id="metricBowlerArm">--</div>
+              <span class="metric-sub" id="metricReleaseTime">Release: --</span>
             </div>
 
             <div class="metric-tile">
-              <span class="metric-label">Line &amp; Batter Action</span>
-              <div class="metric-value sm" id="metricLine">--</div>
-              <span class="metric-sub" id="metricBatterAction">Batter Action: --</span>
-            </div>
-
-            <div class="metric-tile">
-              <span class="metric-label">Lateral Movement</span>
-              <div class="metric-value sm" id="metricDeviation">--</div>
+              <span class="metric-label">Batter Action</span>
+              <div class="metric-value sm" id="metricBatterAction">--</div>
               <span class="metric-sub" id="metricFlightTime">Flight: -- ms</span>
             </div>
           </div>
 
-          <div class="pitch-section">
+          <div class="bat-evidence-card" id="batEvidenceCard">
             <div class="section-bar">
-              <span id="pitchDimensionsLabel">2D Pitch Landing Map (20.12m &times; 3.05m)</span>
-              <span class="pitch-coord-readout" id="pitchMapCoordBadge">Awaiting ball track</span>
+              <span>Pure-Visual Bat Contact Evidence (Zoomed Crease ROI)</span>
+              <span class="pitch-coord-readout" id="batEvidenceMeta">Works on muted &amp; audio clips</span>
             </div>
-            <div class="pitch-dual-grid">
-              <div class="canvas-frame">
-                <canvas id="pitchRadarCanvas" width="490" height="245"></canvas>
-              </div>
-              <div class="beehive-card">
-                <div class="beehive-head">
-                  <span>Stumps Beehive</span>
-                  <span class="beehive-verdict" id="beehiveVerdictBadge">--</span>
-                </div>
-                <canvas id="beehiveCanvas" width="240" height="205"></canvas>
-              </div>
+            <div class="bat-signals-row" id="batSignalsList">
+              <span class="signal-pill">Track a delivery to inspect bat-ball contact gap, off-bat deflection, and swing kinematics.</span>
             </div>
-            <div class="pitch-summary-grid">
-              <div class="pitch-stat"><span>Surface</span><strong id="pitchSurfaceText">--</strong></div>
-              <div class="pitch-stat"><span>Landing Spot</span><strong id="pitchMapSpotText">--</strong></div>
-              <div class="pitch-stat"><span>Bounce</span><strong id="pitchBounceBehaviorText">--</strong></div>
-              <div class="pitch-stat"><span>Movement</span><strong id="pitchMapMoveText">--</strong></div>
-            </div>
-            <p class="pitch-rec-line" id="pitchRecLine">Pitch insight will appear once a delivery is tracked.</p>
           </div>
 
           <div class="multishot-best-card hidden" id="multiShotBestCard">
